@@ -58,7 +58,7 @@ const createMockRepo = () => {
       })
     )
   );
-  const touchLeases = vi.fn<S3DownloadAliasRepository['touchLeases']>(async () => undefined);
+  const touchLeases = vi.fn<S3DownloadAliasRepository['touchLeases']>(async () => 0);
   const disableByAliasId = vi.fn<S3DownloadAliasRepository['disableByAliasId']>(async () => true);
   const deleteByObjects = vi.fn<S3DownloadAliasRepository['deleteByObjects']>(async () => 0);
   const deleteExpiredBefore = vi.fn<S3DownloadAliasRepository['deleteExpiredBefore']>(
@@ -128,11 +128,12 @@ describe('S3DownloadAliasService (DI unit tests)', () => {
     await service.createMany({ items: batchItems, tx: fakeTx });
     expect(mocks.createMany).toHaveBeenCalledWith({ items: batchItems, tx: fakeTx });
 
-    await service.touchLeases({ items: [], tx: fakeTx });
+    expect(await service.touchLeases({ items: [], tx: fakeTx })).toBe(0);
     expect(mocks.touchLeases).not.toHaveBeenCalled();
 
     const leaseItems = [{ aliasId: 'alias-1', purgeAt, lastIssuedAt: fixedNow }];
-    await service.touchLeases({ items: leaseItems, tx: fakeTx });
+    mocks.touchLeases.mockResolvedValueOnce(1);
+    expect(await service.touchLeases({ items: leaseItems, tx: fakeTx })).toBe(1);
     expect(mocks.touchLeases).toHaveBeenCalledWith({ items: leaseItems, tx: fakeTx });
 
     expect(
@@ -217,6 +218,15 @@ describe('S3DownloadAliasService (DI unit tests)', () => {
 
     expect(await store.findByAliasId(dtoWithMeta.aliasId)).toEqual(byKeys[0]);
     expect(await store.findByAliasId('missing')).toBeNull();
+
+    expect(await store.touchLeases([])).toBe(0);
+    mocks.touchLeases.mockResolvedValueOnce(2);
+    const storeLeaseItems = [
+      { aliasId: dtoWithMeta.aliasId, purgeAt: fixedNow, lastIssuedAt: fixedNow },
+      { aliasId: 'alias-id-2', purgeAt: fixedNow, lastIssuedAt: fixedNow }
+    ];
+    expect(await store.touchLeases(storeLeaseItems)).toBe(2);
+    expect(mocks.touchLeases).toHaveBeenCalledWith({ items: storeLeaseItems, tx: undefined });
 
     await store.deleteByObject({ bucketName: 'fastgpt-private', objectKey: 'chat/single.txt' });
     expect(mocks.deleteByObjects).toHaveBeenCalledWith({

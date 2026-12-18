@@ -1166,6 +1166,62 @@ describe('s3 access link', () => {
     await runOrderScenario('expired-first');
   });
 
+  it('rejects batch download URL issuance with DownloadAliasNotFound without resurrecting aliases that expire between read and touchLeases', async () => {
+    const {
+      createS3DownloadAccessUrl,
+      createS3DownloadAccessUrls,
+      parseSignedS3DownloadAlias,
+      s3DownloadAliasService
+    } = await loadAccessLinkModules();
+    const { isS3AccessLinkError, S3AccessLinkErrCode } = await import('@fastgpt-sdk/storage');
+    const aliasesCol = getMongoTestCollection('s3_download_aliases');
+
+    const objectKey = `test/touch-expire-race-${Date.now()}.txt`;
+    const initialUrl = await createS3DownloadAccessUrl({
+      bucketName: 'fastgpt-private',
+      objectKey,
+      expiredTime: getFutureDate(10)
+    });
+    const { aliasId } = parseSignedS3DownloadAlias(extractLastPathSegment(initialUrl));
+    const expiredPurgeAt = new Date(Date.now() - 60_000);
+
+    const origFindByAliasKeysWithServerTime =
+      s3DownloadAliasService.findByAliasKeysWithServerTime.bind(s3DownloadAliasService);
+    vi.spyOn(s3DownloadAliasService, 'findByAliasKeysWithServerTime').mockImplementationOnce(
+      async (params) => {
+        const result = await origFindByAliasKeysWithServerTime(params);
+        expect(result.items).toHaveLength(1);
+        // 模拟初查命中活跃别名后、touchLeases 执行前跨过 purgeAt 过期。
+        await aliasesCol.updateOne({ aliasId }, { $set: { purgeAt: expiredPurgeAt } });
+        return result;
+      }
+    );
+
+    let caughtError: unknown;
+    let issuedUrls: string[] | undefined;
+    try {
+      issuedUrls = await createS3DownloadAccessUrls([
+        {
+          bucketName: 'fastgpt-private',
+          objectKey,
+          ttlMs: 48 * 60 * 60 * 1000
+        }
+      ]);
+    } catch (err) {
+      caughtError = err;
+    }
+
+    expect(issuedUrls).toBeUndefined();
+    expect(isS3AccessLinkError(caughtError)).toBe(true);
+    expect(isS3AccessLinkError(caughtError) ? caughtError.code : undefined).toBe(
+      S3AccessLinkErrCode.downloadAliasNotFound
+    );
+
+    const rawDoc = await aliasesCol.findOne({ aliasId });
+    expect(rawDoc?.purgeAt).toEqual(expiredPurgeAt);
+    expect(await s3DownloadAliasService.findByAliasId({ aliasId })).toBeNull();
+  });
+
   it('creates and reads download aliases inside runInTransaction and deletes aliases by objects', async () => {
     const {
       createS3DownloadAccessUrl,

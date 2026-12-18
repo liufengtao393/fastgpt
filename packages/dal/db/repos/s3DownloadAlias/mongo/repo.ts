@@ -440,16 +440,17 @@ export class MongoS3DownloadAliasRepository
   }: {
     items: TouchS3DownloadAliasLeaseInput[];
     tx?: DbSession;
-  }): Promise<void> {
+  }): Promise<number> {
     const txOpts = this.txOpts(tx);
     if (items.length === 0) {
-      return;
+      return 0;
     }
 
     const parsedItems = items.map((item) => TouchS3DownloadAliasLeaseSchema.parse(item));
     const ordered = this.isInActiveTransaction(txOpts);
+    let matchedCount = 0;
     for (const chunk of this.chunkBatch(parsedItems)) {
-      await this.model.bulkWrite(
+      const res = await this.model.bulkWrite(
         chunk.map((item) => ({
           updateOne: {
             filter: {
@@ -473,7 +474,9 @@ export class MongoS3DownloadAliasRepository
           ordered
         }
       );
+      matchedCount += res.matchedCount ?? 0;
     }
+    return matchedCount;
   }
 
   async disableByAliasId({

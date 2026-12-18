@@ -57,16 +57,16 @@ export class S3DownloadAliasService {
     return this.s3DownloadAliasRepo.createMany({ items, tx });
   }
 
-  /** 批量单调续租下载别名 `purgeAt`。 */
+  /** 批量单调续租未过期下载别名 `purgeAt`，返回实际命中的活跃记录数。 */
   async touchLeases({
     items,
     tx
   }: {
     items: TouchS3DownloadAliasLeaseInput[];
     tx?: DbSession;
-  }): Promise<void> {
+  }): Promise<number> {
     if (items.length === 0) {
-      return;
+      return 0;
     }
     return this.s3DownloadAliasRepo.touchLeases({ items, tx });
   }

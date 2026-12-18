@@ -295,9 +295,12 @@ describe('S3DownloadAliasRepository OceanBase DDL & L0 SQL behavior', () => {
     expect(followUpChunkQuery?.sql.toLowerCase()).toContain('where `alias_key` in');
     expect(followUpChunkQuery?.parameters[followUpChunkQuery.parameters.length - 1]).toEqual(now);
 
-    await repo.touchLeases({
-      items: [{ aliasId: 'l0-alias-1', purgeAt, lastIssuedAt: now }]
-    });
+    expect(await repo.touchLeases({ items: [] })).toBe(0);
+    expect(
+      await repo.touchLeases({
+        items: [{ aliasId: 'l0-alias-1', purgeAt, lastIssuedAt: now }]
+      })
+    ).toBe(1);
     expect(await repo.disableByAliasId({ aliasId: 'l0-alias-1', disabledAt: now })).toBe(true);
     expect(await repo.deleteByObjects({ bucketName: 'fastgpt-private', objectKeys: ['k'] })).toBe(
       2
@@ -1156,13 +1159,21 @@ describe('S3DownloadAliasRepository dual-engine live contract (MongoDB + optiona
           ]
         });
 
-        await repo.touchLeases({ items: [] });
-        await repo.touchLeases({
-          items: [
-            { aliasId: a1!.aliasId, purgeAt: tNewer, lastIssuedAt: reissuedAt },
-            { aliasId: a2!.aliasId, purgeAt: tOlder, lastIssuedAt: reissuedAt }
-          ]
-        });
+        expect(await repo.touchLeases({ items: [] })).toBe(0);
+        expect(
+          await repo.touchLeases({
+            items: [
+              { aliasId: a1!.aliasId, purgeAt: tNewer, lastIssuedAt: reissuedAt },
+              { aliasId: a2!.aliasId, purgeAt: tOlder, lastIssuedAt: reissuedAt }
+            ]
+          })
+        ).toBe(2);
+        // 幂等续租（purgeAt 与 lastIssuedAt 均未变更）仍须命中返回 1（验证 OceanBase CLIENT_FOUND_ROWS 与 Mongo matchedCount 一致）
+        expect(
+          await repo.touchLeases({
+            items: [{ aliasId: a1!.aliasId, purgeAt: tNewer, lastIssuedAt: reissuedAt }]
+          })
+        ).toBe(1);
 
         const afterTouch1 = await repo.findByAliasId({ aliasId: a1!.aliasId });
         const afterTouch2 = await repo.findByAliasId({ aliasId: a2!.aliasId });
@@ -1172,7 +1183,7 @@ describe('S3DownloadAliasRepository dual-engine live contract (MongoDB + optiona
         expect(afterTouch2?.purgeAt).toEqual(t0);
         expect(afterTouch2?.lastIssuedAt).toEqual(reissuedAt);
 
-        // 已过期但尚未物理清理的别名禁止通过 touchLeases 续租复活
+        // 已过期但尚未物理清理的别名禁止通过 touchLeases 续租复活，且返回值只计入活跃行
         const currentServerNow = await getCurrentServerNow(ctx.dialect);
         const expiredAliasPurgeAt = new Date(currentServerNow.getTime() - 2_000);
         const expiredAliasIssuedAt = new Date(currentServerNow.getTime() - 10_000);
@@ -1188,15 +1199,34 @@ describe('S3DownloadAliasRepository dual-engine live contract (MongoDB + optiona
             }
           ]
         });
-        await repo.touchLeases({
-          items: [
-            {
-              aliasId: 'expired-touch-alias',
-              purgeAt: new Date(currentServerNow.getTime() + 60 * 60 * 1000),
-              lastIssuedAt: new Date(currentServerNow.getTime() + 1_000)
-            }
-          ]
-        });
+        expect(
+          await repo.touchLeases({
+            items: [
+              {
+                aliasId: 'expired-touch-alias',
+                purgeAt: new Date(currentServerNow.getTime() + 60 * 60 * 1000),
+                lastIssuedAt: new Date(currentServerNow.getTime() + 1_000)
+              }
+            ]
+          })
+        ).toBe(0);
+        expect(
+          await repo.touchLeases({
+            items: [
+              { aliasId: a1!.aliasId, purgeAt: tNewer, lastIssuedAt: reissuedAt },
+              {
+                aliasId: 'expired-touch-alias',
+                purgeAt: new Date(currentServerNow.getTime() + 60 * 60 * 1000),
+                lastIssuedAt: new Date(currentServerNow.getTime() + 1_000)
+              },
+              {
+                aliasId: 'missing-touch-alias',
+                purgeAt: new Date(currentServerNow.getTime() + 60 * 60 * 1000),
+                lastIssuedAt: new Date(currentServerNow.getTime() + 1_000)
+              }
+            ]
+          })
+        ).toBe(1);
         expect(await repo.findByAliasId({ aliasId: 'expired-touch-alias' })).toBeNull();
         if (ctx.dialect === 'mongo') {
           const rawDoc = await getDbRuntime()

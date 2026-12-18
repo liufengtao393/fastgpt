@@ -416,8 +416,60 @@ describe('S3UploadSessionRepository dual-engine live contract (MongoDB + optiona
         expect(
           await repo.findByTokenHash({ tokenHash: minimal.tokenHash, useReadReplica: true })
         ).toEqual(minimal);
+        expect(minimal.metadata).toBeUndefined();
         expect(await repo.findByTokenHash({ tokenHash: '' })).toBeNull();
         expect(await repo.findByTokenHash({ tokenHash: makeTokenHash('missing') })).toBeNull();
+
+        // 空 metadata: {} 与缺省在 Mongo 和 OceanBase 下均保持 create/findByTokenHash 返回 undefined 且落库省略/NULL，非空键完整保留。
+        const emptyMetaHash = makeTokenHash('empty-meta');
+        const createdEmptyMeta = await repo.create({
+          data: {
+            tokenHash: emptyMetaHash,
+            bucketName: 'fastgpt-private',
+            objectKey: 'chat/empty-meta.txt',
+            maxSize: 1024,
+            uploadPolicy: { defaultContentType: 'text/plain' },
+            metadata: {},
+            expiresAt
+          }
+        });
+        expect(createdEmptyMeta.metadata).toBeUndefined();
+        const readBackEmptyMeta = await repo.findByTokenHash({ tokenHash: emptyMetaHash });
+        expect(readBackEmptyMeta?.metadata).toBeUndefined();
+        if (ctx.dialect === 'mongo') {
+          const rawEmptyMetaDoc = await getDbRuntime()
+            .bindMongoModel<
+              S3UploadSessionMongoDoc,
+              Model<S3UploadSessionMongoDoc>
+            >(s3UploadSessionMongoCollection)
+            .collection.findOne({ tokenHash: emptyMetaHash });
+          expect(rawEmptyMetaDoc?.metadata).toBeUndefined();
+        } else {
+          const rawEmptyMetaRow = await getOceanBaseExecutor<S3UploadSessionDatabase>({
+            datasource: 'main'
+          })
+            .selectFrom(S3UploadSessionTableName)
+            .select(['metadata'])
+            .where('token_hash', '=', emptyMetaHash)
+            .executeTakeFirstOrThrow();
+          expect(rawEmptyMetaRow.metadata).toBeNull();
+        }
+
+        const nonEmptyMetaHash = makeTokenHash('non-empty-meta');
+        const createdNonEmptyMeta = await repo.create({
+          data: {
+            tokenHash: nonEmptyMetaHash,
+            bucketName: 'fastgpt-private',
+            objectKey: 'chat/non-empty-meta.txt',
+            maxSize: 1024,
+            uploadPolicy: { defaultContentType: 'text/plain' },
+            metadata: { source: 'web' },
+            expiresAt
+          }
+        });
+        expect(createdNonEmptyMeta.metadata).toEqual({ source: 'web' });
+        const readBackNonEmptyMeta = await repo.findByTokenHash({ tokenHash: nonEmptyMetaHash });
+        expect(readBackNonEmptyMeta?.metadata).toEqual({ source: 'web' });
 
         // markUsed / revoke 支持幂等更新，未知 tokenHash 返回 false
         const usedAt = new Date('2026-12-01T08:10:00.000Z');

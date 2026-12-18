@@ -393,15 +393,16 @@ export class OceanBaseS3DownloadAliasRepository
   }: {
     items: TouchS3DownloadAliasLeaseInput[];
     tx?: DbSession;
-  }): Promise<void> {
+  }): Promise<number> {
     const executor = this.db(tx);
     if (items.length === 0) {
-      return;
+      return 0;
     }
 
     const parsedItems = items.map((item) => TouchS3DownloadAliasLeaseSchema.parse(item));
+    let matchedCount = 0;
     for (const item of parsedItems) {
-      await executor
+      const res = await executor
         .updateTable(S3DownloadAliasTableName)
         .set({
           update_time: item.lastIssuedAt,
@@ -412,7 +413,9 @@ export class OceanBaseS3DownloadAliasRepository
         // 无 TTL 后台清理引擎下未物理清除的已过期别名禁止通过续租复活。
         .where('purge_at', '>', sql<Date>`UTC_TIMESTAMP(3)`)
         .executeTakeFirst();
+      matchedCount += Number(res.numUpdatedRows ?? 0n);
     }
+    return matchedCount;
   }
 
   async disableByAliasId({

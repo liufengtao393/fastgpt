@@ -14,7 +14,10 @@ export type S3DownloadAliasStore = {
   }>;
   findByAliasId: (aliasId: string) => Promise<S3DownloadAliasRecord | null>;
   createMany: (records: CreateS3DownloadAliasRecord[]) => Promise<S3DownloadAliasRecord[]>;
-  touchLeases: (params: { aliasId: string; purgeAt: Date; lastIssuedAt: Date }[]) => Promise<void>;
+  /** 批量续租别名有效期；返回命中条数以便签发方阻断读取后过期导致的坏链（兼容返回 void 的自定义 store）。 */
+  touchLeases: (
+    params: { aliasId: string; purgeAt: Date; lastIssuedAt: Date }[]
+  ) => Promise<number | void>;
   disableByAliasId: (params: { aliasId: string; disabledAt: Date }) => Promise<void>;
   deleteByObject: (params: { bucketName: string; objectKey: string }) => Promise<void>;
   deleteByObjects: (params: { bucketName: string; objectKeys: string[] }) => Promise<void>;

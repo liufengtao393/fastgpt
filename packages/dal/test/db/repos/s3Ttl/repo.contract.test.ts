@@ -723,24 +723,38 @@ describe.each(backends)('S3TtlRepository contract ($name)', (backend) => {
         expiredTime: future
       });
       let notifyRollbackLocked!: () => void;
-      const rollbackLocked = new Promise<void>((resolve) => {
+      let rejectRollbackLocked!: (reason?: unknown) => void;
+      const rollbackLocked = new Promise<void>((resolve, reject) => {
         notifyRollbackLocked = resolve;
+        rejectRollbackLocked = reject;
       });
       const txDeleteRollbackPromise = runInTransaction(
         async (tx) => {
-          await repo.deleteByKey({ bucketName, minioKey: raceRollbackKey, tx });
+          const deleted = await repo.deleteByKey({ bucketName, minioKey: raceRollbackKey, tx });
+          if (deleted !== 1) {
+            const err = new Error(`Expected deleteByKey to delete 1 row, got ${deleted}`);
+            rejectRollbackLocked(err);
+            throw err;
+          }
           notifyRollbackLocked();
           await pause(60);
           throw new Error('abort promotion lock');
         },
         { datasource: 'main', repos: [S3TtlRepoToken] }
       );
+      const safeRollbackPromise = txDeleteRollbackPromise.catch((err: unknown) => {
+        rejectRollbackLocked(err);
+        return err;
+      });
       await rollbackLocked;
       const [rollbackRes, upsertedAfterRollback] = await Promise.all([
-        txDeleteRollbackPromise.catch((err: unknown) => err),
+        safeRollbackPromise,
         repo.expireNowUpsert({ bucketName, minioKey: raceRollbackKey, expiredTime: now })
       ]);
       expect(rollbackRes).toBeInstanceOf(Error);
+      expect(rollbackRes instanceof Error ? rollbackRes.message : undefined).toBe(
+        'abort promotion lock'
+      );
       expect(upsertedAfterRollback._id).toBe(seedRollback._id);
       expect(upsertedAfterRollback.expiredTime).toEqual(now);
       const rowsAfterRollback = await findS3TtlRowsByKey({ bucketName, minioKey: raceRollbackKey });

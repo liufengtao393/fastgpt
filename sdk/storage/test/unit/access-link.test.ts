@@ -276,6 +276,114 @@ describe('S3 access link SDK core', () => {
     );
   });
 
+  it('rejects with DownloadAliasNotFound without signing or resurrecting when an alias expires between read and touchLeases', async () => {
+    const stores = createMemoryS3AccessLinkStores();
+    const buildDownloadUrl = vi.fn(
+      (signedAlias: string) => `https://file.example.com/d/${signedAlias}`
+    );
+    const onDownloadUrlTiming = vi.fn();
+    let now = new Date(baseNow);
+    const activeParams = {
+      bucketName: 'private',
+      objectKey: 'dataset/team-1/active.png'
+    };
+    const expiringParams = {
+      bucketName: 'private',
+      objectKey: 'dataset/team-1/expiring.png'
+    };
+    const findByAliasKeysWithNow = vi.fn(async (aliasKeys: string[]) => {
+      const records = await stores.downloadAliasStore.findByAliasKeys(aliasKeys);
+      // 模拟读取后到续租前的时间窗口内，其中一个别名越过 purgeAt 过期。
+      for (const alias of stores.downloadAliases.values()) {
+        if (alias.objectKey === expiringParams.objectKey) {
+          stores.downloadAliases.set(alias.aliasId, {
+            ...alias,
+            purgeAt: new Date(now.getTime() - 1_000)
+          });
+        }
+      }
+      return { records, now };
+    });
+
+    const service = createS3AccessLinkService({
+      secret: 'test-secret',
+      routes: {
+        buildDownloadUrl,
+        buildUploadUrl: (token) => `https://file.example.com/u/${token}`
+      },
+      stores: {
+        downloadAlias: {
+          ...stores.downloadAliasStore,
+          findByAliasKeysWithNow
+        },
+        uploadSession: stores.uploadSessionStore
+      },
+      clock: () => now,
+      onDownloadUrlTiming
+    });
+
+    await service.createDownloadUrls([
+      { ...activeParams, expiredTime: new Date(now.getTime() + 10 * 60_000) },
+      { ...expiringParams, expiredTime: new Date(now.getTime() + 10 * 60_000) }
+    ]);
+    buildDownloadUrl.mockClear();
+    onDownloadUrlTiming.mockClear();
+
+    const expiredAliasesBeforeTouch = Array.from(stores.downloadAliases.values()).filter(
+      (item) => item.objectKey === expiringParams.objectKey
+    );
+    expect(expiredAliasesBeforeTouch).toHaveLength(1);
+    const expiringAliasId = expiredAliasesBeforeTouch[0]!.aliasId;
+
+    now = new Date(baseNow.getTime() + 23 * 60 * 60_000);
+    const expectedExpiredPurgeAt = new Date(now.getTime() - 1_000);
+
+    await expect(
+      service.createDownloadUrls([
+        { ...activeParams, expiredTime: new Date(now.getTime() + 10 * 60_000) },
+        { ...expiringParams, expiredTime: new Date(now.getTime() + 10 * 60_000) }
+      ])
+    ).rejects.toMatchObject({
+      code: S3AccessLinkErrCode.downloadAliasNotFound
+    });
+
+    expect(buildDownloadUrl).not.toHaveBeenCalled();
+    expect(onDownloadUrlTiming).not.toHaveBeenCalled();
+    expect(stores.downloadAliases.get(expiringAliasId)?.purgeAt).toEqual(expectedExpiredPurgeAt);
+
+    // 兼容自定义返回 Promise<void> 的旧版 S3DownloadAliasStore
+    const voidTouchLeases = vi.fn(async () => undefined);
+    const compatStores = createMemoryS3AccessLinkStores();
+    let compatNow = new Date(baseNow);
+    const compatService = createS3AccessLinkService({
+      secret: 'test-secret',
+      routes: {
+        buildDownloadUrl: (signedAlias) => `https://file.example.com/d/${signedAlias}`,
+        buildUploadUrl: (token) => `https://file.example.com/u/${token}`
+      },
+      stores: {
+        downloadAlias: {
+          ...compatStores.downloadAliasStore,
+          touchLeases: voidTouchLeases
+        },
+        uploadSession: compatStores.uploadSessionStore
+      },
+      clock: () => compatNow
+    });
+    await compatService.createDownloadUrl({
+      ...activeParams,
+      expiredTime: new Date(compatNow.getTime() + 10 * 60_000)
+    });
+    compatNow = new Date(baseNow.getTime() + 23 * 60 * 60_000);
+    await expect(
+      compatService.createDownloadUrl({
+        ...activeParams,
+        expiredTime: new Date(compatNow.getTime() + 10 * 60_000)
+      })
+    ).resolves.toContain('https://file.example.com/d/');
+    expect(voidTouchLeases).toHaveBeenCalledTimes(1);
+  });
+
   it('does not fail download URL issuance when the timing callback throws', async () => {
     const { service } = createDeterministicService({
       onDownloadUrlTiming: () => {
