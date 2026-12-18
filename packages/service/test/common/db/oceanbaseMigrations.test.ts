@@ -51,17 +51,24 @@ describe('@fastgpt/service/common/db/oceanbaseMigrations', () => {
       }
     });
 
-    const expectedAppliedIds = coreOceanBaseDdlMigrations.map((migration) => migration.id);
-    expect(expectedAppliedIds).toContain('20261208_0001_app_registrations');
-    expect(expectedAppliedIds).toContain('20261215_0600_openapi_mcp_chat_pref');
+    const expectedMainMigrationIds = coreOceanBaseDdlMigrations
+      .filter((migration) => migration.datasource === 'main')
+      .map((migration) => migration.id);
 
+    expect(expectedMainMigrationIds).toEqual(
+      expect.arrayContaining([
+        '20261208_0001_app_registrations',
+        '20261215_0600_openapi_mcp_chat_pref',
+        '20261215_1300_cancel_group_org'
+      ])
+    );
     expect(report).toEqual({
       scope: 'core',
       logMode: 'shared',
       datasources: [
         {
           datasource: 'main',
-          applied: expectedAppliedIds,
+          applied: expectedMainMigrationIds,
           reapplied: [],
           skippedApplied: [],
           skippedUnknownFutureIds: []
@@ -72,5 +79,10 @@ describe('@fastgpt/service/common/db/oceanbaseMigrations', () => {
     expect(executedSql.some((s) => s.includes('`_fg_migrations`'))).toBe(true);
     expect(executedSql.some((s) => s.includes('`app_registrations`'))).toBe(true);
     expect(executedSql.some((s) => s.includes('`openapi_tags`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`account_cancellation`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`team_member_groups`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`team_group_members`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`team_orgs`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`team_org_members`'))).toBe(true);
   });
 });
