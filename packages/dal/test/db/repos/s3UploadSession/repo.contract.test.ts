@@ -5,7 +5,11 @@ import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { MAX_MULTIPART_PART_COUNT } from '@fastgpt/global/common/file/constants';
 import { runTransactionalReadPair } from '@fastgpt/dal/db/base';
 import { injectRepo } from '@fastgpt/dal/db/container';
-import { DbRecordCorruptedError, DbUniqueConflictError } from '@fastgpt/dal/db/errors';
+import {
+  DbConfigurationError,
+  DbRecordCorruptedError,
+  DbUniqueConflictError
+} from '@fastgpt/dal/db/errors';
 import { isMongoUniqueConflictOnFields } from '@fastgpt/dal/db/mongo/errors';
 import { inspectMongoIndexes, syncMongoCollectionIndexes } from '@fastgpt/dal/db/mongo/indexSync';
 import {
@@ -269,6 +273,7 @@ describe('S3UploadSessionRepository OceanBase DDL & L0 SQL behavior', () => {
       )
     );
     expect(casQuery).toBeDefined();
+    expect(casQuery?.sql).toContain('`expires_at` > UTC_TIMESTAMP(3)');
     expect(casQuery?.parameters).toContain(30);
     expect(casQuery?.parameters).toContain(500_000);
     const allSql = queries.map((q) => q.sql).join('\n');
@@ -1426,6 +1431,96 @@ describe('S3UploadSessionRepository dual-engine live contract (MongoDB + optiona
         expect(await repo.markMultipartAborted({ tokenHash: singlePutHash, abortedAt: now })).toBe(
           false
         );
+
+        // 4. 写操作服务端时钟判活：已过期但尚未物理清理的 active / 租约超期 completing 会话均不可被占用或抢占复活。
+        const currentServerNow = await getCurrentServerNow(ctx.dialect);
+        const pastExpiresAt = new Date(currentServerNow.getTime() - 2_000);
+        const expiredActiveHash = makeTokenHash('expactive');
+        const expiredCompletingHash = makeTokenHash('expcompleting');
+
+        await repo.create({
+          data: {
+            tokenHash: expiredActiveHash,
+            bucketName: 'fastgpt-private',
+            objectKey: 'dataset/team-1/expired-active.bin',
+            maxSize: 1024,
+            uploadPolicy: { defaultContentType: 'application/octet-stream' },
+            expiresAt: pastExpiresAt,
+            multipart: {
+              uploadId: 'upload-expired-active',
+              partSize: 512,
+              totalSize: 1024,
+              status: 'active'
+            }
+          }
+        });
+        await repo.create({
+          data: {
+            tokenHash: expiredCompletingHash,
+            bucketName: 'fastgpt-private',
+            objectKey: 'dataset/team-1/expired-completing.bin',
+            maxSize: 1024,
+            uploadPolicy: { defaultContentType: 'application/octet-stream' },
+            expiresAt: pastExpiresAt,
+            multipart: {
+              uploadId: 'upload-expired-completing',
+              partSize: 512,
+              totalSize: 1024,
+              status: 'completing',
+              completionAttemptId: 'stale-expired-attempt',
+              completingAt: new Date(currentServerNow.getTime() - (leaseMs + 5_000))
+            }
+          }
+        });
+
+        expect(
+          await repo.markMultipartCompleting({
+            tokenHash: expiredActiveHash,
+            completionAttemptId: 'should-not-claim-expired-active'
+          })
+        ).toBeNull();
+        expect(
+          await repo.markMultipartCompleting({
+            tokenHash: expiredActiveHash,
+            completionAttemptId: 'should-not-claim-expired-active-lease',
+            leaseMs
+          })
+        ).toBeNull();
+        expect(
+          await repo.markMultipartCompleting({
+            tokenHash: expiredCompletingHash,
+            completionAttemptId: 'should-not-takeover-expired-completing',
+            leaseMs
+          })
+        ).toBeNull();
+
+        if (ctx.dialect === 'mongo') {
+          const rawCollection = getDbRuntime().bindMongoModel<
+            S3UploadSessionMongoDoc,
+            Model<S3UploadSessionMongoDoc>
+          >(s3UploadSessionMongoCollection).collection;
+          const activeDoc = await rawCollection.findOne({ tokenHash: expiredActiveHash });
+          const completingDoc = await rawCollection.findOne({ tokenHash: expiredCompletingHash });
+          expect(activeDoc?.multipart?.status).toBe('active');
+          expect(activeDoc?.multipart?.completionAttemptId).toBeUndefined();
+          expect(completingDoc?.multipart?.completionAttemptId).toBe('stale-expired-attempt');
+        } else {
+          const [activeRow, completingRow] = await Promise.all([
+            getOceanBaseExecutor<S3UploadSessionDatabase>({ datasource: 'main' })
+              .selectFrom(S3UploadSessionTableName)
+              .select(['multipart_status', 'multipart_completion_attempt_id'])
+              .where('token_hash', '=', expiredActiveHash)
+              .executeTakeFirstOrThrow(),
+            getOceanBaseExecutor<S3UploadSessionDatabase>({ datasource: 'main' })
+              .selectFrom(S3UploadSessionTableName)
+              .select(['multipart_status', 'multipart_completion_attempt_id'])
+              .where('token_hash', '=', expiredCompletingHash)
+              .executeTakeFirstOrThrow()
+          ]);
+          expect(activeRow.multipart_status).toBe('active');
+          expect(activeRow.multipart_completion_attempt_id).toBeNull();
+          expect(completingRow.multipart_completion_attempt_id).toBe('stale-expired-attempt');
+        }
       });
 
       it('commits with ordered afterCommit hooks, executes runTransactionalReadPair inside active tx, and rolls back on failure', async () => {
@@ -1568,7 +1663,9 @@ describe('S3UploadSessionRepository dual-engine live contract (MongoDB + optiona
         const expiresAt = new Date(now.getTime() + 60_000);
 
         for (const badTx of [wrongDialectTx, wrongDatasourceTx]) {
-          await expect(repo.findByTokenHash({ tokenHash: '', tx: badTx })).rejects.toThrow();
+          await expect(repo.findByTokenHash({ tokenHash: '', tx: badTx })).rejects.toThrow(
+            DbConfigurationError
+          );
           await expect(
             repo.create({
               data: {
@@ -1581,21 +1678,23 @@ describe('S3UploadSessionRepository dual-engine live contract (MongoDB + optiona
               },
               tx: badTx
             })
-          ).rejects.toThrow();
+          ).rejects.toThrow(DbConfigurationError);
           await expect(
             repo.markUsed({ tokenHash: makeTokenHash('badtx'), usedAt: now, tx: badTx })
-          ).rejects.toThrow();
+          ).rejects.toThrow(DbConfigurationError);
           await expect(
             repo.revoke({ tokenHash: makeTokenHash('badtx'), revokedAt: now, tx: badTx })
-          ).rejects.toThrow();
+          ).rejects.toThrow(DbConfigurationError);
           await expect(
             repo.markMultipartAborted({
               tokenHash: makeTokenHash('badtx'),
               abortedAt: now,
               tx: badTx
             })
-          ).rejects.toThrow();
-          await expect(repo.deleteExpiredBefore({ limit: 0, tx: badTx })).rejects.toThrow();
+          ).rejects.toThrow(DbConfigurationError);
+          await expect(repo.deleteExpiredBefore({ limit: 0, tx: badTx })).rejects.toThrow(
+            DbConfigurationError
+          );
         }
       });
 

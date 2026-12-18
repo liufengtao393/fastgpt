@@ -1,4 +1,5 @@
 import { Types, type Model } from 'mongoose';
+import { z } from 'zod';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
@@ -7,7 +8,11 @@ import {
   ModerationStageEnum
 } from '@fastgpt/global/core/plugin/moderation/constants';
 import { injectRepo } from '@fastgpt/dal/db/container';
-import { DbRecordCorruptedError, DbUniqueConflictError } from '@fastgpt/dal/db/errors';
+import {
+  DbConfigurationError,
+  DbRecordCorruptedError,
+  DbUniqueConflictError
+} from '@fastgpt/dal/db/errors';
 import { inspectMongoIndexes } from '@fastgpt/dal/db/mongo/indexSync';
 import {
   getOceanBaseExecutor,
@@ -728,8 +733,54 @@ describe('ModerationRecordRepository dual-engine live contract (MongoDB + option
         for (const payload of invalidPayloads) {
           await expect(
             repo.create({ data: payload as CreateModerationRecordWriteInput })
-          ).rejects.toThrow();
+          ).rejects.toThrow(z.ZodError);
         }
+
+        // 双引擎写路径统一拒绝空字符串 content（对齐 Mongo required: true 行为），同时保留历史空串可读。
+        const totalBeforeEmptyWrite = (await repo.findPage({ filter: {} })).total;
+        await expect(
+          repo.create({
+            data: {
+              stage: ModerationStageEnum.entry,
+              content: '',
+              verdict: 'pass',
+              actionTaken: ModerationActionEnum.pass
+            }
+          })
+        ).rejects.toThrow(z.ZodError);
+        expect((await repo.findPage({ filter: {} })).total).toBe(totalBeforeEmptyWrite);
+
+        const legacyEmptyContentId = createEntityId();
+        await ctx.insertRawRow(
+          ctx.dialect === 'mongo'
+            ? {
+                table: ModerationRecordCollectionName,
+                row: {
+                  _id: new Types.ObjectId(legacyEmptyContentId),
+                  stage: ModerationStageEnum.entry,
+                  content: '',
+                  verdict: 'pass',
+                  actionTaken: ModerationActionEnum.pass,
+                  createTime: new Date('2026-11-30T08:00:00.000Z')
+                }
+              }
+            : {
+                table: ModerationRecordTableName,
+                row: {
+                  _id: legacyEmptyContentId,
+                  team_id: null,
+                  app_id: null,
+                  stage: ModerationStageEnum.entry,
+                  verdict: 'pass',
+                  action_taken: ModerationActionEnum.pass,
+                  create_time: new Date('2026-11-30T08:00:00.000Z'),
+                  detail: JSON.stringify({ content: '' })
+                }
+              }
+        );
+        const legacyEmptyRow = await repo.findById({ id: legacyEmptyContentId });
+        expect(legacyEmptyRow).not.toBeNull();
+        expect(legacyEmptyRow?.content).toBe('');
       });
 
       it('wraps duplicate _id conflict into DbUniqueConflictError', async () => {
@@ -973,7 +1024,9 @@ describe('ModerationRecordRepository dual-engine live contract (MongoDB + option
         }).session;
 
         for (const badTx of [wrongDialectTx, wrongDatasourceTx]) {
-          await expect(repo.findById({ id: 'invalid-id', tx: badTx })).rejects.toThrow();
+          await expect(repo.findById({ id: 'invalid-id', tx: badTx })).rejects.toThrow(
+            DbConfigurationError
+          );
           await expect(
             repo.create({
               data: {
@@ -984,8 +1037,10 @@ describe('ModerationRecordRepository dual-engine live contract (MongoDB + option
               },
               tx: badTx
             })
-          ).rejects.toThrow();
-          await expect(repo.findPage({ filter: {}, tx: badTx })).rejects.toThrow();
+          ).rejects.toThrow(DbConfigurationError);
+          await expect(repo.findPage({ filter: {}, tx: badTx })).rejects.toThrow(
+            DbConfigurationError
+          );
         }
       });
 

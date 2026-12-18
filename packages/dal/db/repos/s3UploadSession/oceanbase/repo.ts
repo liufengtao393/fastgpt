@@ -1,6 +1,7 @@
 import { sql, type Kysely, type Selectable } from 'kysely';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { OceanBaseRepositoryBase } from '../../../oceanbase/base';
+import { parseOceanBaseJsonColumn, readOceanBaseUtcServerTime } from '../../../oceanbase/helpers';
 import { clampQueryLimit, PersistedDateSchema } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
 import type { DbSession } from '../../../types';
@@ -31,17 +32,6 @@ import {
 } from './table';
 
 const MAX_OCEANBASE_DELETE_BATCH_LIMIT = 10_000;
-
-const parseJsonColumn = (value: unknown): unknown => {
-  if (typeof value !== 'string') {
-    return value;
-  }
-  try {
-    return JSON.parse(value) as unknown;
-  } catch {
-    return value;
-  }
-};
 
 /** S3UploadSession 仓储的 OceanBase（Kysely + mysql2）策略实现。 */
 export class OceanBaseS3UploadSessionRepository
@@ -77,9 +67,9 @@ export class OceanBaseS3UploadSessionRepository
       bucketName: row.bucket_name,
       objectKey: row.object_key,
       maxSize: Number(row.max_size),
-      uploadPolicy: parseJsonColumn(row.upload_policy),
-      fileHint: row.file_hint !== null ? parseJsonColumn(row.file_hint) : null,
-      metadata: row.metadata !== null ? parseJsonColumn(row.metadata) : null,
+      uploadPolicy: parseOceanBaseJsonColumn(row.upload_policy),
+      fileHint: row.file_hint !== null ? parseOceanBaseJsonColumn(row.file_hint) : null,
+      metadata: row.metadata !== null ? parseOceanBaseJsonColumn(row.metadata) : null,
       createTime: row.create_time,
       expiresAt: row.expires_at,
       usedAt: row.used_at,
@@ -97,13 +87,6 @@ export class OceanBaseS3UploadSessionRepository
           }
         : null
     };
-  }
-
-  private async readUtcServerTime(executor: Kysely<S3UploadSessionDatabase>): Promise<Date> {
-    const row = await executor
-      .selectNoFrom(() => sql<Date>`UTC_TIMESTAMP(3)`.as('db_now'))
-      .executeTakeFirstOrThrow();
-    return PersistedDateSchema.parse(row.db_now);
   }
 
   private async updateTimestampByTokenHash({
@@ -271,7 +254,9 @@ export class OceanBaseS3UploadSessionRepository
         multipart_completion_attempt_id: parsed.completionAttemptId,
         multipart_completing_at: sql<Date>`UTC_TIMESTAMP(3)`
       })
-      .where('token_hash', '=', parsed.tokenHash);
+      .where('token_hash', '=', parsed.tokenHash)
+      // 无 TTL 后台清理引擎下未物理清除的已过期会话禁止再占用完成权或被租约抢占复活。
+      .where('expires_at', '>', sql<Date>`UTC_TIMESTAMP(3)`);
 
     const res =
       parsed.leaseMs !== undefined
@@ -398,7 +383,7 @@ export class OceanBaseS3UploadSessionRepository
       defaultLimit: DEFAULT_S3_UPLOAD_SESSION_DELETE_BATCH_LIMIT,
       maxLimit: MAX_OCEANBASE_DELETE_BATCH_LIMIT
     });
-    const cutoff = validBefore ?? (await this.readUtcServerTime(executor));
+    const cutoff = validBefore ?? (await readOceanBaseUtcServerTime(executor));
 
     const res = await executor
       .deleteFrom(S3UploadSessionTableName)

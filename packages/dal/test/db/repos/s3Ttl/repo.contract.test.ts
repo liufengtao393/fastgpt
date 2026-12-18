@@ -7,6 +7,7 @@ import {
   assertLegacyMongoIndexUpgradeInPlace,
   captureAndExplainMongoQuery,
   createContractBackends,
+  createHybridOceanBaseMongoTestHarness,
   createMockOceanBaseKysely,
   createMongoTestHarness,
   getCurrentMongoServerTime,
@@ -15,7 +16,7 @@ import {
 } from '@fastgpt/dal/testing';
 import { createManagedDbSession, runInTransaction } from '../../../../db/transaction';
 import { injectRepo } from '../../../../db/container';
-import { DbConfigurationError } from '../../../../db/errors';
+import { DbConfigurationError, DbError } from '../../../../db/errors';
 import { inspectMongoIndexes } from '../../../../db/mongo/indexSync';
 import { DEFAULT_MONGO_INSERT_CHUNK_SIZE } from '../../../../db/mongo/query';
 import {
@@ -23,7 +24,18 @@ import {
   getOceanBaseExecutor
 } from '../../../../db/oceanbase/base';
 import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '../../../../db/runtime';
+import { DatasetCollectionRepoToken } from '../../../../db/repos/datasetCollection/repo';
+import { moderationRecordMongoCollection } from '../../../../db/repos/moderationRecord/mongo/schema';
+import { ModerationRecordRepoToken } from '../../../../db/repos/moderationRecord/repo';
+import { s3DownloadAliasMongoCollection } from '../../../../db/repos/s3DownloadAlias/mongo/schema';
+import { S3DownloadAliasRepoToken } from '../../../../db/repos/s3DownloadAlias/repo';
 import { S3TtlRepoToken } from '../../../../db/repos/s3Ttl/repo';
+import { s3UploadSessionMongoCollection } from '../../../../db/repos/s3UploadSession/mongo/schema';
+import { S3UploadSessionRepoToken } from '../../../../db/repos/s3UploadSession/repo';
+import { TeamMemberRepoToken } from '../../../../db/repos/teamMember/repo';
+import { UsageRepoToken } from '../../../../db/repos/usage/repo';
+import { UsageItemRepoToken } from '../../../../db/repos/usageItem/repo';
+import { UserRepoToken } from '../../../../db/repos/user/repo';
 import {
   S3_TTL_BATCH_KEYS_CHUNK_SIZE,
   S3TtlClaimedForDeletionError,
@@ -603,6 +615,172 @@ describe.each(backends)('S3TtlRepository contract ($name)', (backend) => {
     });
     expect(inserted.minioKey).toBe('temp/team-1/fresh.csv');
     expect(inserted.expiredTime).toEqual(now);
+
+    // 同键存在多条普通对象记录时，仅更新其中一条并精确返回同一 _id，绝不更新 A 却返回 B 或误补插
+    const multiKey = 'temp/team-1/multi-same-key.csv';
+    await repo.create({ bucketName, minioKey: multiKey, expiredTime: future });
+    await repo.create({ bucketName, minioKey: multiKey, expiredTime: future });
+    await repo.create({
+      bucketName,
+      minioKey: multiKey,
+      expiredTime: future,
+      multipart: { uploadId: 'u-multi-separate' }
+    });
+    const expiredMulti = await repo.expireNowUpsert({
+      bucketName,
+      minioKey: multiKey,
+      expiredTime: now
+    });
+    const multiRows = await findS3TtlRowsByKey({ bucketName, minioKey: multiKey });
+    expect(multiRows).toHaveLength(3);
+    const updatedMultiRow = multiRows.find((row) => String(row._id) === expiredMulti._id);
+    expect(updatedMultiRow?.expiredTime).toEqual(now);
+    const untouchedSiblingRows = multiRows.filter((row) => String(row._id) !== expiredMulti._id);
+    expect(untouchedSiblingRows).toHaveLength(2);
+    expect(
+      untouchedSiblingRows.every((row) => row.expiredTime.getTime() === future.getTime())
+    ).toBe(true);
+
+    // 显式传入外部 tx 时复用当前事务：回滚不落地、提交生效且不重复补插
+    const txReuseKey = 'temp/team-1/tx-reuse.csv';
+    const txSeed = await repo.create({ bucketName, minioKey: txReuseKey, expiredTime: future });
+    await expect(
+      runInTransaction(
+        async (tx) => {
+          const updatedInTx = await repo.expireNowUpsert({
+            bucketName,
+            minioKey: txReuseKey,
+            expiredTime: now,
+            tx
+          });
+          expect(updatedInTx._id).toBe(txSeed._id);
+          throw new Error('rollback expireNowUpsert');
+        },
+        { datasource: 'main', repos: [S3TtlRepoToken] }
+      )
+    ).rejects.toThrow('rollback expireNowUpsert');
+    expect(
+      (await findS3TtlRowsByKey({ bucketName, minioKey: txReuseKey }))[0]?.expiredTime
+    ).toEqual(future);
+
+    const committedTxRes = await runInTransaction(
+      (tx) =>
+        repo.expireNowUpsert({
+          bucketName,
+          minioKey: txReuseKey,
+          expiredTime: now,
+          tx
+        }),
+      { datasource: 'main', repos: [S3TtlRepoToken] }
+    );
+    expect(committedTxRes._id).toBe(txSeed._id);
+    const afterCommitTxRows = await findS3TtlRowsByKey({ bucketName, minioKey: txReuseKey });
+    expect(afterCommitTxRows).toHaveLength(1);
+    expect(afterCommitTxRows[0]?.expiredTime).toEqual(now);
+
+    // OceanBase 并发交错回归：deleteByKey 升格清理与 expireNowUpsert 并发时通过短事务 FOR UPDATE 串行化，
+    // 绝不因旧行刚被删就误触发幽灵重插或回读错行。
+    if (ctx.dialect === 'oceanbase') {
+      const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      // 场景 A：deleteByKey 事务先锁住并删除旧行（提交前交错发起 expireNowUpsert）
+      const raceCommitKey = 'temp/team-1/race-promote-commit.csv';
+      const seedCommit = await repo.create({
+        bucketName,
+        minioKey: raceCommitKey,
+        expiredTime: future
+      });
+      let notifyDeleteLocked!: () => void;
+      const deleteLocked = new Promise<void>((resolve) => {
+        notifyDeleteLocked = resolve;
+      });
+      const txDeleteCommitPromise = runInTransaction(
+        async (tx) => {
+          const deleted = await repo.deleteByKey({ bucketName, minioKey: raceCommitKey, tx });
+          expect(deleted).toBe(1);
+          notifyDeleteLocked();
+          await pause(60);
+          return deleted;
+        },
+        { datasource: 'main', repos: [S3TtlRepoToken] }
+      );
+      await deleteLocked;
+      const [deletedCount, upsertedAfterCommit] = await Promise.all([
+        txDeleteCommitPromise,
+        repo.expireNowUpsert({ bucketName, minioKey: raceCommitKey, expiredTime: now })
+      ]);
+      expect(deletedCount).toBe(1);
+      expect(upsertedAfterCommit._id).not.toBe(seedCommit._id);
+      const rowsAfterCommit = await findS3TtlRowsByKey({ bucketName, minioKey: raceCommitKey });
+      expect(rowsAfterCommit).toHaveLength(1);
+      expect(String(rowsAfterCommit[0]?._id)).toBe(upsertedAfterCommit._id);
+
+      // 场景 B：deleteByKey 事务锁住后回滚，并发 expireNowUpsert 阻塞等待后原地更新同一 _id，不产生重复行
+      const raceRollbackKey = 'temp/team-1/race-promote-rollback.csv';
+      const seedRollback = await repo.create({
+        bucketName,
+        minioKey: raceRollbackKey,
+        expiredTime: future
+      });
+      let notifyRollbackLocked!: () => void;
+      const rollbackLocked = new Promise<void>((resolve) => {
+        notifyRollbackLocked = resolve;
+      });
+      const txDeleteRollbackPromise = runInTransaction(
+        async (tx) => {
+          await repo.deleteByKey({ bucketName, minioKey: raceRollbackKey, tx });
+          notifyRollbackLocked();
+          await pause(60);
+          throw new Error('abort promotion lock');
+        },
+        { datasource: 'main', repos: [S3TtlRepoToken] }
+      );
+      await rollbackLocked;
+      const [rollbackRes, upsertedAfterRollback] = await Promise.all([
+        txDeleteRollbackPromise.catch((err: unknown) => err),
+        repo.expireNowUpsert({ bucketName, minioKey: raceRollbackKey, expiredTime: now })
+      ]);
+      expect(rollbackRes).toBeInstanceOf(Error);
+      expect(upsertedAfterRollback._id).toBe(seedRollback._id);
+      expect(upsertedAfterRollback.expiredTime).toEqual(now);
+      const rowsAfterRollback = await findS3TtlRowsByKey({ bucketName, minioKey: raceRollbackKey });
+      expect(rowsAfterRollback).toHaveLength(1);
+
+      // 场景 C：expireNowUpsert 持锁更新未提交期间，并发 deleteByKey 必须阻塞等待到更新提交后完整删空，不留幽灵记录
+      const raceUpsertFirstKey = 'temp/team-1/race-upsert-then-promote.csv';
+      const seedUpsertFirst = await repo.create({
+        bucketName,
+        minioKey: raceUpsertFirstKey,
+        expiredTime: future
+      });
+      let notifyUpsertLocked!: () => void;
+      const upsertLocked = new Promise<void>((resolve) => {
+        notifyUpsertLocked = resolve;
+      });
+      const txUpsertPromise = runInTransaction(
+        async (tx) => {
+          const updated = await repo.expireNowUpsert({
+            bucketName,
+            minioKey: raceUpsertFirstKey,
+            expiredTime: now,
+            tx
+          });
+          notifyUpsertLocked();
+          await pause(60);
+          return updated;
+        },
+        { datasource: 'main', repos: [S3TtlRepoToken] }
+      );
+      await upsertLocked;
+      const [upsertedFirst, deletedAfterUpsert] = await Promise.all([
+        txUpsertPromise,
+        repo.deleteByKey({ bucketName, minioKey: raceUpsertFirstKey })
+      ]);
+      expect(upsertedFirst._id).toBe(seedUpsertFirst._id);
+      expect(deletedAfterUpsert).toBe(1);
+      expect(await findS3TtlRowsByKey({ bucketName, minioKey: raceUpsertFirstKey })).toEqual([]);
+      expect(await repo.claimForDeletion({ id: upsertedFirst._id })).toBe(false);
+    }
   });
 
   it('isolates object TTL deleteByKey, deleteByKeys, and extendExpirationUpsert from coexisting multipart abort rows', async () => {
@@ -1570,6 +1748,8 @@ describe('S3TtlRepository OceanBase DDL & L0 SQL behavior', () => {
     const now = new Date('2026-12-15T10:00:00.123Z');
     const id1 = createEntityId();
     const id2 = createEntityId();
+    const vanishedId = createEntityId();
+    let txRunnerCalls = 0;
 
     const { db, queries } = createMockOceanBaseKysely((q) => {
       const normalized = q.sql.toLowerCase();
@@ -1619,6 +1799,63 @@ describe('S3TtlRepository OceanBase DDL & L0 SQL behavior', () => {
       if (normalized.includes('order by `minio_key` asc')) {
         return { rows: [{ minio_key: 'a_1/b%2/f.txt' }] };
       }
+      if (normalized.includes('from `s3_ttls`') && normalized.includes('for update')) {
+        if (q.parameters.includes('k-vanished')) {
+          return {
+            rows: [
+              {
+                _id: vanishedId,
+                bucket_name: 'b',
+                minio_key: 'k-vanished',
+                keys_json: null,
+                prefix_key: null,
+                expired_time: now,
+                multipart_upload_id: null,
+                multipart_json: null,
+                deleting: 0
+              }
+            ]
+          };
+        }
+        if (q.parameters.includes('k-unmatched')) {
+          return { rows: [] };
+        }
+        return {
+          rows: [
+            {
+              _id: id1,
+              bucket_name: 'b',
+              minio_key: 'k1',
+              keys_json: null,
+              prefix_key: null,
+              expired_time: now,
+              multipart_upload_id: null,
+              multipart_json: null,
+              deleting: 0
+            }
+          ]
+        };
+      }
+      if (normalized.includes('from `s3_ttls`') && normalized.includes('where `_id` = ?')) {
+        if (q.parameters.includes(vanishedId)) {
+          return { rows: [] };
+        }
+        return {
+          rows: [
+            {
+              _id: id1,
+              bucket_name: 'b',
+              minio_key: 'k1',
+              keys_json: null,
+              prefix_key: null,
+              expired_time: now,
+              multipart_upload_id: null,
+              multipart_json: null,
+              deleting: 0
+            }
+          ]
+        };
+      }
       if (normalized.includes('from `s3_ttls`')) {
         return {
           rows: [
@@ -1645,7 +1882,11 @@ describe('S3TtlRepository OceanBase DDL & L0 SQL behavior', () => {
     configureDbRuntime({
       dialect: 'oceanbase',
       mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt',
-      oceanBaseExecutorResolver: () => db
+      oceanBaseExecutorResolver: () => db,
+      transactionRunner: async ({ execute }) => {
+        txRunnerCalls += 1;
+        return execute(db);
+      }
     });
 
     const repo = injectRepo(S3TtlRepoToken);
@@ -1657,12 +1898,69 @@ describe('S3TtlRepository OceanBase DDL & L0 SQL behavior', () => {
     });
     expect(queries.some((q) => q.sql.includes('GREATEST(`expired_time`, ?)'))).toBe(true);
 
+    // 1. 命中已存在行时：无 tx 开启短事务 FOR UPDATE -> 按 _id 更新 -> 按 _id 回读，禁止误插入新行
+    const queriesBeforeHit = queries.length;
+    const txCallsBeforeHit = txRunnerCalls;
     const expiredNow = await repo.expireNowUpsert({
       bucketName: 'b',
       minioKey: 'k1',
       expiredTime: now
     });
     expect(expiredNow._id).toBe(id1);
+    expect(txRunnerCalls - txCallsBeforeHit).toBe(1);
+    const hitQueries = queries.slice(queriesBeforeHit);
+    expect(hitQueries.map((q) => q.sql.toLowerCase())).toEqual([
+      expect.stringContaining('for update'),
+      expect.stringContaining('where `_id` = ?'),
+      expect.stringContaining('where `_id` = ?')
+    ]);
+    expect(hitQueries.some((q) => q.sql.toLowerCase().startsWith('insert into'))).toBe(false);
+    expect(hitQueries[1]?.parameters).toContain(id1);
+    expect(hitQueries[2]?.parameters).toContain(id1);
+
+    // 2. 外部传入 tx 时直接复用，不再嵌套开启新事务
+    const extTx = createManagedDbSession({
+      dialect: 'oceanbase',
+      datasource: 'main',
+      nativeTx: db
+    });
+    try {
+      const txCallsBeforeExt = txRunnerCalls;
+      const expiredWithExtTx = await repo.expireNowUpsert({
+        bucketName: 'b',
+        minioKey: 'k1',
+        expiredTime: now,
+        tx: extTx.session
+      });
+      expect(expiredWithExtTx._id).toBe(id1);
+      expect(txRunnerCalls).toBe(txCallsBeforeExt);
+    } finally {
+      extTx.dispose('committed');
+    }
+
+    // 3. 初始未命中时才执行 INSERT，且更新后意外丢失行直接 fail-fast 抛 DbError 禁止补插幽灵行
+    const queriesBeforeMiss = queries.length;
+    const insertedNew = await repo.expireNowUpsert({
+      bucketName: 'b',
+      minioKey: 'k-unmatched',
+      expiredTime: now
+    });
+    expect(insertedNew.minioKey).toBe('k-unmatched');
+    const missQueries = queries.slice(queriesBeforeMiss);
+    expect(missQueries.some((q) => q.sql.toLowerCase().startsWith('insert into'))).toBe(true);
+    expect(missQueries.some((q) => q.sql.toLowerCase().startsWith('update'))).toBe(false);
+
+    const queriesBeforeVanish = queries.length;
+    await expect(
+      repo.expireNowUpsert({
+        bucketName: 'b',
+        minioKey: 'k-vanished',
+        expiredTime: now
+      })
+    ).rejects.toBeInstanceOf(DbError);
+    expect(
+      queries.slice(queriesBeforeVanish).some((q) => q.sql.toLowerCase().startsWith('insert into'))
+    ).toBe(false);
 
     expect(
       await repo.finalizeMultipartUpload({
@@ -1738,6 +2036,75 @@ describe('S3TtlRepository MongoDB legacy index compatibility', () => {
       expect(inspectResult.optionMismatches).toEqual([]);
       expect(inspectResult.extraManagedIndexes).toEqual([]);
       expect(liveIndexes.some((idx) => idx.expireAfterSeconds !== undefined)).toBe(false);
+    } finally {
+      await mongo.close();
+    }
+  });
+});
+
+describe('PR OB-2 hybrid mode real-Token transaction verification', () => {
+  it('fails closed before callback on mixed OB-2 + Mongo-only repo tokens in hybrid mode and routes pure OB-2 transactions to oceanbase', async () => {
+    const hybrid = await createHybridOceanBaseMongoTestHarness({
+      collections: [
+        s3TtlMongoCollection,
+        moderationRecordMongoCollection,
+        s3DownloadAliasMongoCollection,
+        s3UploadSessionMongoCollection
+      ],
+      oceanBaseTransactionRunner: async ({ execute }) => execute({ engine: 'oceanbase-hybrid' })
+    });
+
+    try {
+      const accountCallback = vi.fn(async () => 'should-not-run');
+      await expect(
+        runInTransaction(accountCallback, {
+          datasource: 'main',
+          repos: [TeamMemberRepoToken, UserRepoToken, S3TtlRepoToken]
+        })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(accountCallback).not.toHaveBeenCalled();
+
+      const reTrainingCallback = vi.fn(async () => 'should-not-run');
+      await expect(
+        runInTransaction(reTrainingCallback, {
+          datasource: 'main',
+          repos: [DatasetCollectionRepoToken, UsageRepoToken, UsageItemRepoToken, S3TtlRepoToken]
+        })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(reTrainingCallback).not.toHaveBeenCalled();
+
+      const pureOb2Dialect = await runInTransaction(async (tx) => tx.dialect, {
+        datasource: 'main',
+        repos: [
+          S3TtlRepoToken,
+          ModerationRecordRepoToken,
+          S3DownloadAliasRepoToken,
+          S3UploadSessionRepoToken
+        ]
+      });
+      expect(pureOb2Dialect).toBe('oceanbase');
+    } finally {
+      await hybrid.close();
+    }
+  });
+
+  it('routes mixed production repo tokens cleanly to mongo when runtime primary dialect is mongo', async () => {
+    const mongo = await createMongoTestHarness({
+      collections: [s3TtlMongoCollection]
+    });
+
+    try {
+      const accountDialect = await runInTransaction(async (tx) => tx.dialect, {
+        datasource: 'main',
+        repos: [TeamMemberRepoToken, UserRepoToken, S3TtlRepoToken]
+      });
+      expect(accountDialect).toBe('mongo');
+
+      const reTrainingDialect = await runInTransaction(async (tx) => tx.dialect, {
+        datasource: 'main',
+        repos: [DatasetCollectionRepoToken, UsageRepoToken, UsageItemRepoToken, S3TtlRepoToken]
+      });
+      expect(reTrainingDialect).toBe('mongo');
     } finally {
       await mongo.close();
     }

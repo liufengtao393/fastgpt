@@ -2,6 +2,7 @@ import { sql, type Kysely } from 'kysely';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { DbError, DbUniqueConflictError } from '../../../errors';
 import { OceanBaseRepositoryBase } from '../../../oceanbase/base';
+import { readOceanBaseUtcServerTime } from '../../../oceanbase/helpers';
 import { clampQueryLimit, PersistedDateSchema } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
 import type { DbSession } from '../../../types';
@@ -56,7 +57,9 @@ export class OceanBaseS3DownloadAliasRepository
     });
   }
 
-  private mapRow(row: S3DownloadAliasOceanBaseRow) {
+  private mapRow(row: {
+    [K in keyof S3DownloadAliasOceanBaseRow]: S3DownloadAliasOceanBaseRow[K] | null;
+  }) {
     return {
       _id: row._id,
       aliasId: row.alias_id,
@@ -71,13 +74,6 @@ export class OceanBaseS3DownloadAliasRepository
       purgeAt: row.purge_at,
       disabledAt: row.disabled_at
     };
-  }
-
-  private async readUtcServerTime(executor: Kysely<S3DownloadAliasDatabase>): Promise<Date> {
-    const row = await executor
-      .selectNoFrom(() => sql<Date>`UTC_TIMESTAMP(3)`.as('db_now'))
-      .executeTakeFirstOrThrow();
-    return PersistedDateSchema.parse(row.db_now);
   }
 
   private prepareCreateItems(
@@ -198,7 +194,7 @@ export class OceanBaseS3DownloadAliasRepository
     if (uniqueKeys.length === 0) {
       return {
         items: [],
-        serverTime: await this.readUtcServerTime(executor)
+        serverTime: await readOceanBaseUtcServerTime(executor)
       };
     }
 
@@ -206,24 +202,66 @@ export class OceanBaseS3DownloadAliasRepository
     let dbNow: Date | undefined;
 
     for (const chunk of this.chunkBatch(uniqueKeys)) {
+      if (dbNow === undefined) {
+        // 首片（含全部未命中场景）以单行服务端时钟 CTE 左连接别名表，单次 SQL 往返同步取回同源 serverTime；
+        // 后续分片直接复用该 dbNow 基准过滤 purge_at，避免跨分片时钟漂移。
+        const rows = await executor
+          .with('clock', (db) => db.selectNoFrom(() => sql<Date>`UTC_TIMESTAMP(3)`.as('__db_now')))
+          .selectFrom('clock')
+          .leftJoin(S3DownloadAliasTableName, (join) =>
+            join
+              .on(`${S3DownloadAliasTableName}.alias_key`, 'in', chunk)
+              .onRef(`${S3DownloadAliasTableName}.purge_at`, '>', 'clock.__db_now')
+          )
+          .select([
+            'clock.__db_now',
+            `${S3DownloadAliasTableName}._id`,
+            `${S3DownloadAliasTableName}.alias_id`,
+            `${S3DownloadAliasTableName}.alias_key`,
+            `${S3DownloadAliasTableName}.bucket_name`,
+            `${S3DownloadAliasTableName}.object_key`,
+            `${S3DownloadAliasTableName}.filename`,
+            `${S3DownloadAliasTableName}.response_content_type`,
+            `${S3DownloadAliasTableName}.create_time`,
+            `${S3DownloadAliasTableName}.update_time`,
+            `${S3DownloadAliasTableName}.last_issued_at`,
+            `${S3DownloadAliasTableName}.purge_at`,
+            `${S3DownloadAliasTableName}.disabled_at`
+          ])
+          .execute();
+
+        const firstRow = rows[0];
+        if (firstRow === undefined) {
+          throw new DbError({
+            code: 'DB_OPERATION_FAILED',
+            message: `Clock CTE query on "${this.tableName}" unexpectedly returned zero rows`
+          });
+        }
+        dbNow = PersistedDateSchema.parse(firstRow.__db_now);
+
+        for (const row of rows) {
+          if (row._id !== null) {
+            rawMappedRows.push(this.mapRow(row));
+          }
+        }
+        continue;
+      }
+
       const rows = await executor
         .selectFrom(S3DownloadAliasTableName)
         .selectAll()
-        .select(() => sql<Date>`UTC_TIMESTAMP(3)`.as('__db_now'))
         .where('alias_key', 'in', chunk)
-        .where('purge_at', '>', sql<Date>`UTC_TIMESTAMP(3)`)
+        .where('purge_at', '>', dbNow)
         .execute();
 
       for (const row of rows) {
-        dbNow ??= PersistedDateSchema.parse(row.__db_now);
         rawMappedRows.push(this.mapRow(row));
       }
     }
 
-    const serverTime = dbNow ?? (await this.readUtcServerTime(executor));
     return {
       items: this.parseList(rawMappedRows),
-      serverTime
+      serverTime: dbNow ?? (await readOceanBaseUtcServerTime(executor))
     };
   }
 
@@ -371,6 +409,8 @@ export class OceanBaseS3DownloadAliasRepository
           purge_at: sql<Date>`GREATEST(\`purge_at\`, ${item.purgeAt})`
         })
         .where('alias_id', '=', item.aliasId)
+        // 无 TTL 后台清理引擎下未物理清除的已过期别名禁止通过续租复活。
+        .where('purge_at', '>', sql<Date>`UTC_TIMESTAMP(3)`)
         .executeTakeFirst();
     }
   }
@@ -444,7 +484,7 @@ export class OceanBaseS3DownloadAliasRepository
       defaultLimit: DEFAULT_S3_DOWNLOAD_ALIAS_DELETE_BATCH_LIMIT,
       maxLimit: MAX_OCEANBASE_DELETE_BATCH_LIMIT
     });
-    const cutoff = validBefore ?? (await this.readUtcServerTime(executor));
+    const cutoff = validBefore ?? (await readOceanBaseUtcServerTime(executor));
 
     const res = await executor
       .deleteFrom(S3DownloadAliasTableName)

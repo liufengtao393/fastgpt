@@ -1,9 +1,12 @@
 import { sql, type Kysely, type Selectable } from 'kysely';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { isPlainRecord } from '@fastgpt/global/common/system/utils';
+import { DbConfigurationError, DbError } from '../../../errors';
 import { OceanBaseRepositoryBase } from '../../../oceanbase/base';
-import { clampQueryLimit, dedupeNonEmptyStrings, PersistedDateSchema } from '../../../parse';
-import type { DbRuntime } from '../../../runtime';
+import { parseOceanBaseJsonColumn, readOceanBaseUtcServerTime } from '../../../oceanbase/helpers';
+import { clampQueryLimit, dedupeNonEmptyStrings } from '../../../parse';
+import { getConfiguredDbRuntime, type DbRuntime } from '../../../runtime';
+import { runInTransaction } from '../../../transaction';
 import type { DbSession } from '../../../types';
 import {
   CreateS3TtlBatchKeysInputSchema,
@@ -41,17 +44,6 @@ import {
 } from '../repo.type';
 import { S3TtlTableName, type S3TtlDatabase, type S3TtlOceanBaseRow } from './table';
 
-const parseJsonColumn = (value: unknown): unknown => {
-  if (typeof value !== 'string') {
-    return value;
-  }
-  try {
-    return JSON.parse(value) as unknown;
-  } catch {
-    return value;
-  }
-};
-
 /** S3Ttl 仓储的 OceanBase（Kysely + mysql2）策略实现。 */
 export class OceanBaseS3TtlRepository
   extends OceanBaseRepositoryBase<S3TtlDatabase, typeof S3TtlTableName, typeof S3TtlDomainSchema>
@@ -66,9 +58,9 @@ export class OceanBaseS3TtlRepository
   }
 
   private mapRow(row: Selectable<S3TtlOceanBaseRow>) {
-    const parsedKeys = row.keys_json !== null ? parseJsonColumn(row.keys_json) : undefined;
+    const parsedKeys = row.keys_json !== null ? parseOceanBaseJsonColumn(row.keys_json) : undefined;
     const parsedMultipart =
-      row.multipart_json !== null ? parseJsonColumn(row.multipart_json) : undefined;
+      row.multipart_json !== null ? parseOceanBaseJsonColumn(row.multipart_json) : undefined;
     const multipart = (() => {
       if (parsedMultipart !== undefined) {
         if (isPlainRecord(parsedMultipart)) {
@@ -94,13 +86,6 @@ export class OceanBaseS3TtlRepository
       expiredTime: row.expired_time,
       multipart
     };
-  }
-
-  private async readUtcServerTime(executor: Kysely<S3TtlDatabase>): Promise<Date> {
-    const row = await executor
-      .selectNoFrom(() => sql<Date>`UTC_TIMESTAMP(3)`.as('db_now'))
-      .executeTakeFirstOrThrow();
-    return PersistedDateSchema.parse(row.db_now);
   }
 
   async create({ tx, ...input }: CreateS3TtlInput & { tx?: DbSession }): Promise<S3TtlDomainDTO> {
@@ -318,62 +303,99 @@ export class OceanBaseS3TtlRepository
     tx,
     ...input
   }: ExtendS3TtlExpirationInput & { tx?: DbSession }): Promise<S3TtlDomainDTO> {
-    const executor = this.db(tx);
-    const parsed = ExtendS3TtlExpirationInputSchema.parse(input);
-
-    const updateRes = await executor
-      .updateTable(S3TtlTableName)
-      .set({
-        expired_time: sql<Date>`LEAST(\`expired_time\`, ${parsed.expiredTime})`
-      })
-      .where('bucket_name', '=', parsed.bucketName)
-      .where('minio_key', '=', parsed.minioKey)
-      .where('multipart_upload_id', 'is', null)
-      .where('multipart_json', 'is', null)
-      .orderBy('_id', 'asc')
-      .limit(1)
-      .executeTakeFirst();
-
-    if (Number(updateRes.numUpdatedRows ?? 0n) >= 1) {
-      const updated = await executor
-        .selectFrom(S3TtlTableName)
-        .selectAll()
-        .where('bucket_name', '=', parsed.bucketName)
-        .where('minio_key', '=', parsed.minioKey)
-        .where('multipart_upload_id', 'is', null)
-        .where('multipart_json', 'is', null)
-        .orderBy('_id', 'asc')
-        .limit(1)
-        .executeTakeFirst();
-      // 若两次往返之间发生并发清理删除导致回查未命中，继续回落至补插路径保证最终存在目标过期 TTL。
-      if (updated !== undefined) {
-        return this.parseRow(this.mapRow(updated));
+    let initialExecutor: Kysely<S3TtlDatabase> | undefined;
+    if (tx !== undefined) {
+      initialExecutor = this.db(tx);
+    } else {
+      this.assertRuntimeOpen(`expireNowUpsert on "${this.tableName}"`);
+      if (getConfiguredDbRuntime('oceanbase') !== this.runtime) {
+        throw new DbConfigurationError(
+          `Cannot open implicit OceanBase transaction for "${this.tableName}" when repository is bound to a non-active DbRuntime`
+        );
       }
     }
 
-    const id = createEntityId();
-    await this.withUniqueConflict(() =>
-      executor
-        .insertInto(S3TtlTableName)
-        .values({
-          _id: id,
-          bucket_name: parsed.bucketName,
-          minio_key: parsed.minioKey,
-          keys_json: null,
-          prefix_key: null,
-          expired_time: parsed.expiredTime,
-          multipart_upload_id: null,
-          multipart_json: null,
-          deleting: 0
-        })
-        .execute()
-    );
+    const parsed = ExtendS3TtlExpirationInputSchema.parse(input);
 
-    return this.parseRow({
-      _id: id,
-      bucketName: parsed.bucketName,
-      minioKey: parsed.minioKey,
-      expiredTime: parsed.expiredTime
+    const executeUpsert = async (
+      activeTx: DbSession,
+      boundExecutor?: Kysely<S3TtlDatabase>
+    ): Promise<S3TtlDomainDTO> => {
+      const executor = boundExecutor ?? this.db(activeTx);
+      // 同一事务内先用阻塞 FOR UPDATE 锁定首个普通对象 TTL 再按 _id 精确更新与回读，
+      // 避免与并发 deleteByKey 升格清理交错时因中间行消失误补插幽灵 TTL 或同键多行下返回错行。
+      const locked = await this.selectForUpdate({
+        tx: activeTx,
+        limit: 1,
+        skipLocked: false,
+        buildQuery: (db) =>
+          db
+            .selectFrom(S3TtlTableName)
+            .selectAll()
+            .where('bucket_name', '=', parsed.bucketName)
+            .where('minio_key', '=', parsed.minioKey)
+            .where('multipart_upload_id', 'is', null)
+            .where('multipart_json', 'is', null)
+            .orderBy('_id', 'asc')
+      });
+
+      const existing = locked[0];
+      if (existing !== undefined) {
+        await executor
+          .updateTable(S3TtlTableName)
+          .set({
+            expired_time: sql<Date>`LEAST(\`expired_time\`, ${parsed.expiredTime})`
+          })
+          .where('_id', '=', existing._id)
+          .executeTakeFirst();
+
+        const reloaded = await executor
+          .selectFrom(S3TtlTableName)
+          .selectAll()
+          .where('_id', '=', existing._id)
+          .executeTakeFirst();
+        if (reloaded === undefined) {
+          throw new DbError({
+            code: 'DB_OPERATION_FAILED',
+            message: `Locked "${this.tableName}" row "${existing._id}" disappeared before reload in expireNowUpsert`
+          });
+        }
+        return this.parseRow(this.mapRow(reloaded));
+      }
+
+      const id = createEntityId();
+      await this.withUniqueConflict(() =>
+        executor
+          .insertInto(S3TtlTableName)
+          .values({
+            _id: id,
+            bucket_name: parsed.bucketName,
+            minio_key: parsed.minioKey,
+            keys_json: null,
+            prefix_key: null,
+            expired_time: parsed.expiredTime,
+            multipart_upload_id: null,
+            multipart_json: null,
+            deleting: 0
+          })
+          .execute()
+      );
+
+      return this.parseRow({
+        _id: id,
+        bucketName: parsed.bucketName,
+        minioKey: parsed.minioKey,
+        expiredTime: parsed.expiredTime
+      });
+    };
+
+    if (tx !== undefined) {
+      return executeUpsert(tx, initialExecutor);
+    }
+
+    return runInTransaction((activeTx) => executeUpsert(activeTx), {
+      dialect: 'oceanbase',
+      datasource: this.datasource
     });
   }
 
@@ -434,7 +456,7 @@ export class OceanBaseS3TtlRepository
   }: FindExpiredS3TtlInput & { tx?: DbSession } = {}): Promise<S3TtlExpiredBatchResult> {
     const executor = this.readDb({ tx });
     const parsed = FindExpiredS3TtlInputSchema.parse(input);
-    const serverTime = parsed.before ?? (await this.readUtcServerTime(executor));
+    const serverTime = parsed.before ?? (await readOceanBaseUtcServerTime(executor));
     const safeLimit = clampQueryLimit(parsed.limit, {
       defaultLimit: 500,
       maxLimit: 1000

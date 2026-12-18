@@ -3,7 +3,11 @@ import { Types, type Model } from 'mongoose';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { injectRepo } from '@fastgpt/dal/db/container';
-import { DbRecordCorruptedError, DbUniqueConflictError } from '@fastgpt/dal/db/errors';
+import {
+  DbConfigurationError,
+  DbRecordCorruptedError,
+  DbUniqueConflictError
+} from '@fastgpt/dal/db/errors';
 import { inspectMongoIndexes } from '@fastgpt/dal/db/mongo/indexSync';
 import { getOceanBaseExecutor } from '@fastgpt/dal/db/oceanbase/base';
 import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
@@ -26,7 +30,8 @@ import {
 } from '../../../../db/repos/s3DownloadAlias/mongo/schema';
 import {
   S3_DOWNLOAD_ALIAS_OCEANBASE_DDL,
-  S3DownloadAliasTableName
+  S3DownloadAliasTableName,
+  type S3DownloadAliasDatabase
 } from '../../../../db/repos/s3DownloadAlias/oceanbase/table';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -172,13 +177,37 @@ describe('S3DownloadAliasRepository OceanBase DDL & L0 SQL behavior', () => {
           ]
         };
       }
-      if (normalized.includes('where `alias_key` in')) {
+      if (normalized.includes('left join `s3_download_aliases`')) {
+        if (q.parameters.includes(makeAliasKey('l0-valid'))) {
+          return {
+            rows: [
+              { ...validRow, __db_now: now },
+              { ...corruptedRow, __db_now: now }
+            ]
+          };
+        }
         return {
           rows: [
-            { ...validRow, __db_now: now },
-            { ...corruptedRow, __db_now: now }
+            {
+              __db_now: now,
+              _id: null,
+              alias_id: null,
+              alias_key: null,
+              bucket_name: null,
+              object_key: null,
+              filename: null,
+              response_content_type: null,
+              create_time: null,
+              update_time: null,
+              last_issued_at: null,
+              purge_at: null,
+              disabled_at: null
+            }
           ]
         };
+      }
+      if (normalized.includes('where `alias_key` in')) {
+        return { rows: [] };
       }
       if (normalized.startsWith('delete from `s3_download_aliases`')) {
         return { rows: [], numAffectedRows: 2n };
@@ -244,6 +273,28 @@ describe('S3DownloadAliasRepository OceanBase DDL & L0 SQL behavior', () => {
     expect(batch.items).toHaveLength(1);
     expect(batch.items[0]?._id).toBe(validId);
 
+    // 非空全部未命中时也必须保持单条 CTE + LEFT JOIN SQL 往返且返回同源服务端时间，禁止回落二次查钟。
+    const queryCountBeforeAllMiss = queries.length;
+    const allMissBatch = await repo.findByAliasKeysWithServerTime({
+      aliasKeys: [makeAliasKey('l0-miss-1'), makeAliasKey('l0-miss-2')]
+    });
+    expect(queries.length - queryCountBeforeAllMiss).toBe(1);
+    expect(allMissBatch).toEqual({ items: [], serverTime: now });
+
+    // 多分片批次首片通过 CTE 取回 serverTime，后续分片复用该基准时间过滤 purge_at 且不额外查钟。
+    const queryCountBeforeMultiChunk = queries.length;
+    const multiChunkKeys = Array.from({ length: 501 }, (_, idx) =>
+      makeAliasKey(`l0-chunk-${String(idx).padStart(4, '0')}`)
+    );
+    const multiChunkBatch = await repo.findByAliasKeysWithServerTime({
+      aliasKeys: multiChunkKeys
+    });
+    expect(queries.length - queryCountBeforeMultiChunk).toBe(2);
+    expect(multiChunkBatch).toEqual({ items: [], serverTime: now });
+    const followUpChunkQuery = queries[queries.length - 1];
+    expect(followUpChunkQuery?.sql.toLowerCase()).toContain('where `alias_key` in');
+    expect(followUpChunkQuery?.parameters[followUpChunkQuery.parameters.length - 1]).toEqual(now);
+
     await repo.touchLeases({
       items: [{ aliasId: 'l0-alias-1', purgeAt, lastIssuedAt: now }]
     });
@@ -272,6 +323,7 @@ describe('S3DownloadAliasRepository OceanBase DDL & L0 SQL behavior', () => {
     expect(allSql).toContain('UTC_TIMESTAMP(3)');
     expect(allSql).not.toContain('NOW(');
     expect(allSql).toContain('GREATEST(`purge_at`, ?)');
+    expect(allSql).toContain('`purge_at` > UTC_TIMESTAMP(3)');
   });
 });
 
@@ -1120,6 +1172,51 @@ describe('S3DownloadAliasRepository dual-engine live contract (MongoDB + optiona
         expect(afterTouch2?.purgeAt).toEqual(t0);
         expect(afterTouch2?.lastIssuedAt).toEqual(reissuedAt);
 
+        // 已过期但尚未物理清理的别名禁止通过 touchLeases 续租复活
+        const currentServerNow = await getCurrentServerNow(ctx.dialect);
+        const expiredAliasPurgeAt = new Date(currentServerNow.getTime() - 2_000);
+        const expiredAliasIssuedAt = new Date(currentServerNow.getTime() - 10_000);
+        await repo.createMany({
+          items: [
+            {
+              aliasId: 'expired-touch-alias',
+              aliasKey: makeAliasKey('expired-touch'),
+              bucketName: 'fastgpt-private',
+              objectKey: 'obj/expired-touch.txt',
+              lastIssuedAt: expiredAliasIssuedAt,
+              purgeAt: expiredAliasPurgeAt
+            }
+          ]
+        });
+        await repo.touchLeases({
+          items: [
+            {
+              aliasId: 'expired-touch-alias',
+              purgeAt: new Date(currentServerNow.getTime() + 60 * 60 * 1000),
+              lastIssuedAt: new Date(currentServerNow.getTime() + 1_000)
+            }
+          ]
+        });
+        expect(await repo.findByAliasId({ aliasId: 'expired-touch-alias' })).toBeNull();
+        if (ctx.dialect === 'mongo') {
+          const rawDoc = await getDbRuntime()
+            .bindMongoModel<
+              S3DownloadAliasMongoDoc,
+              Model<S3DownloadAliasMongoDoc>
+            >(s3DownloadAliasMongoCollection)
+            .collection.findOne({ aliasId: 'expired-touch-alias' });
+          expect(rawDoc?.purgeAt).toEqual(expiredAliasPurgeAt);
+          expect(rawDoc?.lastIssuedAt).toEqual(expiredAliasIssuedAt);
+        } else {
+          const rawRow = await getOceanBaseExecutor<S3DownloadAliasDatabase>({ datasource: 'main' })
+            .selectFrom(S3DownloadAliasTableName)
+            .select(['purge_at', 'last_issued_at'])
+            .where('alias_id', '=', 'expired-touch-alias')
+            .executeTakeFirstOrThrow();
+          expect(rawRow.purge_at).toEqual(expiredAliasPurgeAt);
+          expect(rawRow.last_issued_at).toEqual(expiredAliasIssuedAt);
+        }
+
         const disabledAt = new Date(now.getTime() + 10_000);
         expect(await repo.disableByAliasId({ aliasId: a1!.aliasId, disabledAt })).toBe(true);
         expect(await repo.disableByAliasId({ aliasId: 'missing-alias', disabledAt })).toBe(false);
@@ -1315,15 +1412,21 @@ describe('S3DownloadAliasRepository dual-engine live contract (MongoDB + optiona
         }).session;
 
         for (const badTx of [wrongDialectTx, wrongDatasourceTx]) {
-          await expect(repo.createMany({ items: [], tx: badTx })).rejects.toThrow();
+          await expect(repo.createMany({ items: [], tx: badTx })).rejects.toThrow(
+            DbConfigurationError
+          );
           await expect(
             repo.findByAliasKeysWithServerTime({ aliasKeys: [], tx: badTx })
-          ).rejects.toThrow();
-          await expect(repo.touchLeases({ items: [], tx: badTx })).rejects.toThrow();
+          ).rejects.toThrow(DbConfigurationError);
+          await expect(repo.touchLeases({ items: [], tx: badTx })).rejects.toThrow(
+            DbConfigurationError
+          );
           await expect(
             repo.deleteByObjects({ bucketName: 'fastgpt-private', objectKeys: [], tx: badTx })
-          ).rejects.toThrow();
-          await expect(repo.deleteExpiredBefore({ limit: 0, tx: badTx })).rejects.toThrow();
+          ).rejects.toThrow(DbConfigurationError);
+          await expect(repo.deleteExpiredBefore({ limit: 0, tx: badTx })).rejects.toThrow(
+            DbConfigurationError
+          );
         }
       });
 

@@ -2,6 +2,7 @@ import type { Selectable } from 'kysely';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { isPlainRecord } from '@fastgpt/global/common/system/utils';
 import { OceanBaseRepositoryBase } from '../../../oceanbase/base';
+import { parseOceanBaseJsonColumn } from '../../../oceanbase/helpers';
 import {
   clampQueryLimit,
   clampQueryOffset,
@@ -26,17 +27,6 @@ import {
   type ModerationRecordOceanBaseRow
 } from './table';
 
-const parseJsonColumn = (value: unknown): unknown => {
-  if (typeof value !== 'string') {
-    return value;
-  }
-  try {
-    return JSON.parse(value) as unknown;
-  } catch {
-    return value;
-  }
-};
-
 /** ModerationRecord 仓储的 OceanBase（Kysely + mysql2）策略实现。 */
 export class OceanBaseModerationRecordRepository
   extends OceanBaseRepositoryBase<
@@ -55,7 +45,7 @@ export class OceanBaseModerationRecordRepository
   }
 
   private mapRow(row: Selectable<ModerationRecordOceanBaseRow>) {
-    const parsedDetail = parseJsonColumn(row.detail);
+    const parsedDetail = parseOceanBaseJsonColumn(row.detail);
     // `detail` 损坏为非对象时保留空对象，使下游 Zod 对必填 `content` 触发与 Mongo 一致的坏行拦截/Warn & Skip。
     const detail = isPlainRecord(parsedDetail) ? parsedDetail : {};
 
