@@ -54,6 +54,8 @@ describe('@fastgpt/service/common/db/oceanbaseMigrations', () => {
     const expectedAppliedIds = coreOceanBaseDdlMigrations.map((migration) => migration.id);
     expect(expectedAppliedIds).toContain('20261208_0001_app_registrations');
     expect(expectedAppliedIds).toContain('20261215_0600_openapi_mcp_chat_pref');
+    expect(expectedAppliedIds).toContain('20261215_0701_tracks_main');
+    expect(expectedAppliedIds).toContain('20261215_0702_telemetry_log');
 
     expect(report).toEqual({
       scope: 'core',
@@ -72,5 +74,7 @@ describe('@fastgpt/service/common/db/oceanbaseMigrations', () => {
     expect(executedSql.some((s) => s.includes('`_fg_migrations`'))).toBe(true);
     expect(executedSql.some((s) => s.includes('`app_registrations`'))).toBe(true);
     expect(executedSql.some((s) => s.includes('`openapi_tags`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`tracks`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`app_chat_logs`'))).toBe(true);
   });
 });
