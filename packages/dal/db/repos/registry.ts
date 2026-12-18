@@ -32,7 +32,9 @@ import { datasetQaTrainingMongoCollection } from './datasetQaTraining/mongo/sche
 import { datasetSynonymMongoCollection } from './datasetSynonym/mongo/schema';
 import { datasetSynonymMappingMongoCollection } from './datasetSynonymMapping/mongo/schema';
 import { evalItemMongoCollection } from './evalItem/mongo/schema';
+import { EVAL_ITEM_OCEANBASE_DDL } from './evalItem/oceanbase/table';
 import { evaluationMongoCollection } from './evaluation/mongo/schema';
+import { EVALUATION_OCEANBASE_DDL } from './evaluation/oceanbase/table';
 import { groupMemberMongoCollection } from './groupMember/mongo/schema';
 import { imageMongoCollection } from './image/mongo/schema';
 import { llmRequestRecordMongoCollection } from './llmRequestRecord/mongo/schema';
@@ -56,6 +58,7 @@ import { vectorTaskMongoCollection } from './vectorTask/mongo/schema';
 import { s3TtlMongoCollection } from './s3Ttl/mongo/schema';
 import { s3UploadSessionMongoCollection } from './s3UploadSession/mongo/schema';
 import { sandboxInstanceMongoCollection } from './sandboxInstance/mongo/schema';
+import { SANDBOX_INSTANCE_OCEANBASE_DDL } from './sandboxInstance/oceanbase/table';
 import { systemInstanceConfigMongoCollection } from './systemInstanceConfig/mongo/schema';
 import { systemMigrationFailedRecordMongoCollection } from './systemMigrationFailedRecord/mongo/schema';
 import { systemMigrationStateMongoCollection } from './systemMigrationState/mongo/schema';
@@ -160,4 +163,9 @@ export const coreMongoCollections: readonly MongoCollectionDefinition<unknown>[]
 ];
 
 /** 开源主仓已迁入 `@fastgpt/dal` 的 OceanBase 原生建表 DDL 列表（供测试环境初始化使用）。 */
-export const coreOceanBaseDdls: readonly string[] = [APP_REGISTRATION_OCEANBASE_DDL];
+export const coreOceanBaseDdls: readonly string[] = [
+  APP_REGISTRATION_OCEANBASE_DDL,
+  EVAL_ITEM_OCEANBASE_DDL,
+  EVALUATION_OCEANBASE_DDL,
+  SANDBOX_INSTANCE_OCEANBASE_DDL
+];
