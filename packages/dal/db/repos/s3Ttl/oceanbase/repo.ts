@@ -522,24 +522,45 @@ export class OceanBaseS3TtlRepository
     const executor = this.readDb({ tx });
     const parsed = FindS3TtlKeysByPrefixInputSchema.parse(input);
     const limit = parsed.limit ?? S3_TTL_BATCH_KEYS_CHUNK_SIZE;
-    const upperBound = `${parsed.prefix.slice(0, -1)}0`;
-    if (parsed.afterKey !== undefined && parsed.afterKey >= upperBound) {
+    const prefixes = Array.isArray(parsed.prefix) ? parsed.prefix : [parsed.prefix];
+    const afterKey = parsed.afterKey;
+    const after = afterKey !== undefined ? Buffer.from(afterKey) : undefined;
+    // prefix 以 '/'（0x2F）结尾，替换为下一字节 '0'（0x30）构造精确闭开区间；
+    // 按 UTF-8 字节序（与 Mongo BSON 及 OceanBase utf8mb4_bin 一致）裁剪各区间，避免全局 > afterKey 干扰范围索引。
+    const ranges = prefixes.flatMap(
+      (prefix): Array<{ lowerOp: '>' | '>='; lowerValue: string; upper: string }> => {
+        const upper = `${prefix.slice(0, -1)}0`;
+        if (after !== undefined && after.compare(Buffer.from(upper)) >= 0) {
+          return [];
+        }
+        if (
+          after !== undefined &&
+          afterKey !== undefined &&
+          after.compare(Buffer.from(prefix)) >= 0
+        ) {
+          return [{ lowerOp: '>', lowerValue: afterKey, upper }];
+        }
+        return [{ lowerOp: '>=', lowerValue: prefix, upper }];
+      }
+    );
+    if (ranges.length === 0) {
       return { keys: [] };
     }
 
-    let query = executor
+    const rawRows = await executor
       .selectFrom(S3TtlTableName)
       .select('minio_key')
       .where('bucket_name', '=', parsed.bucketName)
-      .where('minio_key', '<', upperBound);
-
-    if (parsed.afterKey !== undefined && parsed.afterKey >= parsed.prefix) {
-      query = query.where('minio_key', '>', parsed.afterKey);
-    } else {
-      query = query.where('minio_key', '>=', parsed.prefix);
-    }
-
-    const rawRows = await query
+      .where((eb) =>
+        eb.or(
+          ranges.map((range) =>
+            eb.and([
+              eb('minio_key', range.lowerOp, range.lowerValue),
+              eb('minio_key', '<', range.upper)
+            ])
+          )
+        )
+      )
       .orderBy('minio_key', 'asc')
       .limit(limit + 1)
       .execute();

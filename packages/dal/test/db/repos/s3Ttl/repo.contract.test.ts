@@ -1011,6 +1011,138 @@ describe.each(backends)('S3TtlRepository contract ($name)', (backend) => {
     expect(page2).toEqual({
       keys: ['tool-spill/app_1/chat%a/sp_0002.gz']
     });
+
+    // Multi-prefix pagination: unordered prefix array merges in UTF-8 order without duplicates or drops
+    await repo.create({
+      bucketName: 'fastgpt-private',
+      minioKey: 'tool-spill/app_multi/chat1/sp_0001.gz',
+      expiredTime
+    });
+    await repo.create({
+      bucketName: 'fastgpt-private',
+      minioKey: 'tool-spill/app_multi/chat1/sp_0002.gz',
+      expiredTime
+    });
+    await repo.create({
+      bucketName: 'fastgpt-private',
+      minioKey: 'tool-spill/app_multi/chat1/sp_0003.gz',
+      expiredTime
+    });
+    await repo.create({
+      bucketName: 'fastgpt-private',
+      minioKey: 'tool-spill/app_multi/chat10/sp_0001.gz',
+      expiredTime
+    });
+    await repo.create({
+      bucketName: 'fastgpt-private',
+      minioKey: 'tool-spill/app_multi/chat2/sp_0001.gz',
+      expiredTime
+    });
+    await repo.create({
+      bucketName: 'fastgpt-private',
+      minioKey: 'tool-spill/app_multi/chat20/sp_excluded.gz',
+      expiredTime
+    });
+    await repo.create({
+      bucketName: 'fastgpt-public',
+      minioKey: 'tool-spill/app_multi/chat1/sp_other_bucket.gz',
+      expiredTime
+    });
+
+    const unorderedPrefixes = [
+      'tool-spill/app_multi/chat2/',
+      'tool-spill/app_multi/chat10/',
+      'tool-spill/app_multi/chat1/'
+    ];
+    const multiPage1 = await repo.findKeysByPrefix({
+      bucketName: 'fastgpt-private',
+      prefix: unorderedPrefixes,
+      limit: 2
+    });
+    expect(multiPage1).toEqual({
+      keys: ['tool-spill/app_multi/chat1/sp_0001.gz', 'tool-spill/app_multi/chat1/sp_0002.gz'],
+      nextAfterKey: 'tool-spill/app_multi/chat1/sp_0002.gz'
+    });
+
+    // Cursor inside first prefix still yields trailing keys of first prefix plus subsequent prefixes
+    const multiPage2 = await repo.findKeysByPrefix({
+      bucketName: 'fastgpt-private',
+      prefix: unorderedPrefixes,
+      afterKey: multiPage1.nextAfterKey,
+      limit: 2
+    });
+    expect(multiPage2).toEqual({
+      keys: ['tool-spill/app_multi/chat1/sp_0003.gz', 'tool-spill/app_multi/chat10/sp_0001.gz'],
+      nextAfterKey: 'tool-spill/app_multi/chat10/sp_0001.gz'
+    });
+
+    const multiPage3 = await repo.findKeysByPrefix({
+      bucketName: 'fastgpt-private',
+      prefix: unorderedPrefixes,
+      afterKey: multiPage2.nextAfterKey,
+      limit: 2
+    });
+    expect(multiPage3).toEqual({
+      keys: ['tool-spill/app_multi/chat2/sp_0001.gz']
+    });
+
+    const collectedMultiKeys = [...multiPage1.keys, ...multiPage2.keys, ...multiPage3.keys];
+    expect(collectedMultiKeys).toEqual([
+      'tool-spill/app_multi/chat1/sp_0001.gz',
+      'tool-spill/app_multi/chat1/sp_0002.gz',
+      'tool-spill/app_multi/chat1/sp_0003.gz',
+      'tool-spill/app_multi/chat10/sp_0001.gz',
+      'tool-spill/app_multi/chat2/sp_0001.gz'
+    ]);
+
+    // afterKey past all prefixes returns empty keys cleanly
+    expect(
+      await repo.findKeysByPrefix({
+        bucketName: 'fastgpt-private',
+        prefix: unorderedPrefixes,
+        afterKey: 'tool-spill/app_multi/chat99/',
+        limit: 5
+      })
+    ).toEqual({ keys: [] });
+    expect(
+      await repo.findKeysByPrefix({
+        bucketName: 'fastgpt-private',
+        prefix: unorderedPrefixes,
+        afterKey: 'tool-spill/app_multi/chat2/sp_0001.gz',
+        limit: 5
+      })
+    ).toEqual({ keys: [] });
+
+    // UTF-8 byte order vs UTF-16: '！' (U+FF01, EF BC 81) precedes '😀' (U+1F600, F0 9F 98 80)
+    await repo.create({
+      bucketName: 'fastgpt-private',
+      minioKey: 'tool-spill/app_utf8/😀/k1.gz',
+      expiredTime
+    });
+    await repo.create({
+      bucketName: 'fastgpt-private',
+      minioKey: 'tool-spill/app_utf8/！/k1.gz',
+      expiredTime
+    });
+    const utf8Prefixes = ['tool-spill/app_utf8/😀/', 'tool-spill/app_utf8/！/'];
+    const utf8Page1 = await repo.findKeysByPrefix({
+      bucketName: 'fastgpt-private',
+      prefix: utf8Prefixes,
+      limit: 1
+    });
+    expect(utf8Page1).toEqual({
+      keys: ['tool-spill/app_utf8/！/k1.gz'],
+      nextAfterKey: 'tool-spill/app_utf8/！/k1.gz'
+    });
+    const utf8Page2 = await repo.findKeysByPrefix({
+      bucketName: 'fastgpt-private',
+      prefix: utf8Prefixes,
+      afterKey: utf8Page1.nextAfterKey,
+      limit: 2
+    });
+    expect(utf8Page2).toEqual({
+      keys: ['tool-spill/app_utf8/😀/k1.gz']
+    });
   });
 
   it('rejects wrong-dialect/wrong-datasource DbSession on the first line before early returns', async () => {
@@ -1547,6 +1679,28 @@ describe('S3TtlRepository OceanBase DDL & L0 SQL behavior', () => {
 
     const prefix = await repo.findKeysByPrefix({ bucketName: 'b', prefix: 'a_1/b%2/' });
     expect(prefix).toEqual({ keys: ['a_1/b%2/f.txt'] });
+
+    const multiPrefix = await repo.findKeysByPrefix({
+      bucketName: 'b',
+      prefix: ['a_1/b%2/', 'a_1/c/'],
+      afterKey: 'a_1/b%2/a',
+      limit: 2
+    });
+    expect(multiPrefix).toEqual({ keys: ['a_1/b%2/f.txt'] });
+    const multiPrefixSql = queries[queries.length - 1]?.sql ?? '';
+    expect(multiPrefixSql).toContain(
+      '((`minio_key` > ? and `minio_key` < ?) or (`minio_key` >= ? and `minio_key` < ?))'
+    );
+
+    const queryCountBeforeShortCircuit = queries.length;
+    expect(
+      await repo.findKeysByPrefix({
+        bucketName: 'b',
+        prefix: ['a_1/b%2/', 'a_1/c/'],
+        afterKey: 'a_1/z/'
+      })
+    ).toEqual({ keys: [] });
+    expect(queries.length).toBe(queryCountBeforeShortCircuit);
 
     const allSql = queries.map((q) => q.sql).join('\n');
     expect(allSql).toContain('UTC_TIMESTAMP(3)');
