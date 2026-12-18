@@ -18,6 +18,15 @@ export class S3AvatarSource extends S3PublicBucket {
     super();
   }
 
+  /**
+   * 提取本服务 S3 托管头像的对象 key；内置静态图标、外部 URL 或历史 Mongo 图片返回 null。
+   */
+  static extractManagedKey(avatar?: string | null): string | null {
+    if (!avatar || !avatar.startsWith(imageBaseUrl)) return null;
+    const key = avatar.slice(imageBaseUrl.length);
+    return isS3ObjectKey(key, 'avatar') ? key : null;
+  }
+
   get prefix(): string {
     return imageBaseUrl;
   }
@@ -26,9 +35,7 @@ export class S3AvatarSource extends S3PublicBucket {
    * 提取本服务 S3 托管头像的对象 key；内置静态图标、外部 URL 或历史 Mongo 图片返回 null。
    */
   extractManagedKey(avatar?: string | null): string | null {
-    if (!avatar || !avatar.startsWith(this.prefix)) return null;
-    const key = avatar.slice(this.prefix.length);
-    return isS3ObjectKey(key, 'avatar') ? key : null;
+    return S3AvatarSource.extractManagedKey(avatar);
   }
 
   async createUploadAvatarURL({

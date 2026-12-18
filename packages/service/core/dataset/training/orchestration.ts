@@ -3,9 +3,12 @@ import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
 import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
 import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
 import type { DatasetDataTrainingWorkMode } from '@fastgpt/dal/db/repos/datasetData/repo.type';
+import { DatasetQaTrainingRepoToken } from '@fastgpt/dal/db/repos/datasetQaTraining/repo';
+import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { UsageRepoToken } from '@fastgpt/dal/db/repos/usage/repo';
+import { UsageItemRepoToken } from '@fastgpt/dal/db/repos/usageItem/repo';
 import { runInTransaction } from '@fastgpt/dal/db/transaction';
-import type { DbSession } from '@fastgpt/dal/db/types';
+import type { DbSession, DialectAwareRepoToken } from '@fastgpt/dal/db/types';
 import { ObjectIdSchema } from '@fastgpt/global/common/type/mongo';
 import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
 import type { DatasetModelIssue } from '@fastgpt/global/core/ai/model/issue';
@@ -35,12 +38,16 @@ import {
 } from '../../../support/wallet/usage/controller';
 import { serviceEnv } from '../../../env';
 import { persistChunkImageReferences } from '../data/inlineImages/entity';
+import { getChunkImageReferences } from '../data/inlineImages/utils';
 import { getDatasetModelReference } from '../model';
 import { getDatasetSynonymTransformContext } from '../synonym/service';
 import { datasetQaTrainingService } from './qaService';
 import { scheduleParseRawTextDeletion } from './mongo/progress';
 import { enqueueDatasetTrainingBatch } from './runtime';
 import { filterTrainingDataList, prepareDatasetIndexTrainingChunks } from './utils';
+
+const hasPendingDatasetDataS3Ttl = (data: ReadonlyArray<{ imageId?: string }>) =>
+  data.some((item) => Boolean(item.imageId) && isS3ObjectKey(item.imageId, 'dataset'));
 
 /** 预落库一批分块，并在同一事务取消已引用图片的临时过期设置。 */
 export const createPendingDatasetData = async (
@@ -59,7 +66,11 @@ export const createPendingDatasetData = async (
   tx?: DbSession
 ): Promise<string[]> => {
   if (!tx) {
-    return runInTransaction((tx) => createPendingDatasetData(input, tx), { dialect: 'mongo' });
+    const repos: DialectAwareRepoToken[] = [
+      DatasetDataRepoToken,
+      ...(hasPendingDatasetDataS3Ttl(input.data) ? [S3TtlRepoToken] : [])
+    ];
+    return runInTransaction((tx) => createPendingDatasetData(input, tx), { repos });
   }
   const { scope, data, indexStatus, synonymVersion, indexSize } = input;
   const createdData = await injectRepo(DatasetDataRepoToken).createMany({
@@ -280,9 +291,13 @@ export const ensureDatasetCollectionTraining = async (
   tx?: DbSession
 ): Promise<void> => {
   if (!tx) {
-    return runInTransaction((tx) => ensureDatasetCollectionTraining(input, tx), {
-      dialect: 'mongo'
-    });
+    const repos: DialectAwareRepoToken[] = [
+      DatasetCollectionRepoToken,
+      UsageRepoToken,
+      UsageItemRepoToken,
+      ...(input.parse && input.hasWork !== false ? [S3TtlRepoToken] : [])
+    ];
+    return runInTransaction((tx) => ensureDatasetCollectionTraining(input, tx), { repos });
   }
   const {
     teamId,
@@ -486,7 +501,19 @@ export const appendDatasetIndexTraining = async (
     return { insertLen: dataIds.length, dataIds };
   };
 
-  return tx ? append(tx) : runInTransaction(append, { dialect: 'mongo' });
+  if (tx) return append(tx);
+
+  const hasS3Ttl =
+    dataToIndex.length > 0 &&
+    (getChunkImageReferences(dataToIndex).size > 0 || hasPendingDatasetDataS3Ttl(dataToIndex));
+  const repos: DialectAwareRepoToken[] = [
+    DatasetCollectionRepoToken,
+    UsageRepoToken,
+    UsageItemRepoToken,
+    ...(dataToIndex.length > 0 ? [DatasetDataRepoToken] : []),
+    ...(hasS3Ttl ? [S3TtlRepoToken] : [])
+  ];
+  return runInTransaction(append, { repos });
 };
 
 /** 追加 QA 原文，数据 ID 由 Worker 生成问答分块时创建。 */
@@ -526,7 +553,17 @@ export const appendDatasetQaTraining = async (
     return { insertLen, dataIds: [] };
   };
 
-  return tx ? append(tx) : runInTransaction(append, { dialect: 'mongo' });
+  if (tx) return append(tx);
+
+  const hasS3Ttl = sourceChunks.length > 0 && getChunkImageReferences(sourceChunks).size > 0;
+  const repos: DialectAwareRepoToken[] = [
+    DatasetCollectionRepoToken,
+    UsageRepoToken,
+    UsageItemRepoToken,
+    ...(sourceChunks.length > 0 ? [DatasetQaTrainingRepoToken] : []),
+    ...(hasS3Ttl ? [S3TtlRepoToken] : [])
+  ];
+  return runInTransaction(append, { repos });
 };
 
 /** 数据集变更事务内批次标记待重建数据，仅为有实际分块的集合准备账单。 */

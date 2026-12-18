@@ -435,7 +435,8 @@ describe('S3UploadSessionRepository dual-engine live contract (MongoDB + optiona
         });
         expect(createdEmptyMeta.metadata).toBeUndefined();
         const readBackEmptyMeta = await repo.findByTokenHash({ tokenHash: emptyMetaHash });
-        expect(readBackEmptyMeta?.metadata).toBeUndefined();
+        expect(readBackEmptyMeta).not.toBeNull();
+        expect(readBackEmptyMeta!.metadata).toBeUndefined();
         if (ctx.dialect === 'mongo') {
           const rawEmptyMetaDoc = await getDbRuntime()
             .bindMongoModel<
@@ -443,7 +444,8 @@ describe('S3UploadSessionRepository dual-engine live contract (MongoDB + optiona
               Model<S3UploadSessionMongoDoc>
             >(s3UploadSessionMongoCollection)
             .collection.findOne({ tokenHash: emptyMetaHash });
-          expect(rawEmptyMetaDoc?.metadata).toBeUndefined();
+          expect(rawEmptyMetaDoc).not.toBeNull();
+          expect(rawEmptyMetaDoc!.metadata).toBeUndefined();
         } else {
           const rawEmptyMetaRow = await getOceanBaseExecutor<S3UploadSessionDatabase>({
             datasource: 'main'

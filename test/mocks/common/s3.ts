@@ -264,14 +264,18 @@ vi.mock('@fastgpt/service/common/s3/buckets/private', () => ({
 // Mock S3 source modules
 vi.mock('@fastgpt/service/common/s3/sources/avatar', () => {
   const prefix = '/api/system/img/';
+  const extractManagedKey = (avatar?: string | null) => {
+    if (!avatar || !avatar.startsWith(prefix)) return null;
+    const key = avatar.slice(prefix.length);
+    return key.startsWith('avatar/') ? key : null;
+  };
   return {
+    S3AvatarSource: {
+      extractManagedKey
+    },
     getS3AvatarSource: vi.fn(() => ({
       prefix,
-      extractManagedKey: vi.fn((avatar?: string | null) => {
-        if (!avatar || !avatar.startsWith(prefix)) return null;
-        const key = avatar.slice(prefix.length);
-        return key.startsWith('avatar/') ? key : null;
-      }),
+      extractManagedKey: vi.fn(extractManagedKey),
       createUploadAvatarURL: vi.fn().mockResolvedValue({
         url: 'http://localhost:9000/mock-bucket',
         fields: { key: 'mock-key' },

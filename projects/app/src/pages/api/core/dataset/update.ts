@@ -10,7 +10,7 @@ import {
 import { ManagePermissionVal } from '@fastgpt/global/support/permission/constant';
 import type { ApiRequestProps } from '@fastgpt/next/type';
 import { runInTransaction } from '@fastgpt/dal/db/transaction';
-import type { DbSession } from '@fastgpt/dal/db/types';
+import type { DbSession, DialectAwareRepoToken } from '@fastgpt/dal/db/types';
 import { getTeamModelHandle } from '@fastgpt/service/core/ai/model/catalog/service';
 import {
   computeDatasetModelIssues,
@@ -18,6 +18,9 @@ import {
 } from '@fastgpt/service/core/ai/model/issue';
 import { injectRepo } from '@fastgpt/dal/db/container';
 import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
+import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { refreshDatasetSyncSchedule } from '@fastgpt/service/core/dataset/datasetSync';
 import {
   applyApiDatasetSyncAll,
@@ -38,7 +41,7 @@ import { ZodError } from 'zod';
 import { moveDataset } from '@/service/core/dataset/move';
 import { isEmptyModelValue } from '@fastgpt/global/core/ai/model/reference';
 import { computedCollectionChunkSettings } from '@fastgpt/global/core/dataset/training/utils';
-import { getS3AvatarSource } from '@fastgpt/service/common/s3/sources/avatar';
+import { getS3AvatarSource, S3AvatarSource } from '@fastgpt/service/common/s3/sources/avatar';
 import { isInternalAddress, PRIVATE_URL_TEXT } from '@fastgpt/service/common/system/utils';
 import {
   ApiRequestInputParseError,
@@ -362,7 +365,25 @@ async function handler(req: ApiRequestProps<UpdateDatasetBody>) {
     await getS3AvatarSource().refreshAvatar(avatar, dataset.avatar, tx);
   };
 
-  await runInTransaction((tx) => onUpdate(tx), { dialect: 'mongo', timeoutScope: 'commit' });
+  const mayEnableCollectionPermission =
+    dataset.type !== DatasetTypeEnum.folder &&
+    dataset.collectionPermissionEnabled !== true &&
+    (apiDatasetServer?.permissionSync === true ||
+      dataset.apiDatasetServer?.permissionSync === true);
+  const hasManagedAvatarChange =
+    Boolean(avatar) &&
+    avatar !== dataset.avatar &&
+    Boolean(
+      S3AvatarSource.extractManagedKey(avatar) || S3AvatarSource.extractManagedKey(dataset.avatar)
+    );
+  const repos: DialectAwareRepoToken[] = [
+    DatasetRepoToken,
+    ...(syncAll !== undefined || mayEnableCollectionPermission ? [DatasetCollectionRepoToken] : []),
+    ...(mayEnableCollectionPermission ? [ResourcePermissionRepoToken] : []),
+    ...(hasManagedAvatarChange ? [S3TtlRepoToken] : [])
+  ];
+
+  await runInTransaction((tx) => onUpdate(tx), { repos, timeoutScope: 'commit' });
 
   if (typeof autoSync === 'boolean') await refreshDatasetSyncSchedule(String(id));
 

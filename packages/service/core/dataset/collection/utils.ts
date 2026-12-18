@@ -1,7 +1,7 @@
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
 import { isProVersion } from '../../../common/system/constants';
 import { getLogger, LogCategories } from '../../../common/logger';
-import type { DbSession } from '@fastgpt/dal/db/types';
+import type { DbSession, DialectAwareRepoToken } from '@fastgpt/dal/db/types';
 import { runInTransaction } from '@fastgpt/dal/db/transaction';
 import { injectRepo } from '@fastgpt/dal/db/container';
 import {
@@ -17,6 +17,11 @@ import type {
   DatasetCollectionIdDatasetDTO
 } from '@fastgpt/dal/db/repos/datasetCollection/repo.type';
 import { DatasetCollectionTagV2RepoToken } from '@fastgpt/dal/db/repos/datasetCollectionTagV2/repo';
+import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
+import { DatasetQaTrainingRepoToken } from '@fastgpt/dal/db/repos/datasetQaTraining/repo';
+import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
+import { UsageRepoToken } from '@fastgpt/dal/db/repos/usage/repo';
+import { UsageItemRepoToken } from '@fastgpt/dal/db/repos/usageItem/repo';
 import { datasetCollectionTagService } from '../tag/service';
 import {
   type CollectionTagLabelType,
@@ -38,7 +43,10 @@ import {
 import { ApiHttpError } from '../../../common/http/apiError';
 import { getS3DatasetSource } from '../../../common/s3/sources/dataset';
 import { scheduleS3Deletion } from '../../../common/s3/utils';
-import { scheduleParseRawTextDeletion } from '../training/mongo/progress';
+import {
+  getDeletableParseRawTextS3Key,
+  scheduleParseRawTextDeletion
+} from '../training/mongo/progress';
 import { getTeamModelHandle } from '../../ai/model/catalog/service';
 import { getDatasetModelReference } from '../model';
 import { readDatasetSourceRawText } from '../read';
@@ -593,13 +601,26 @@ export const syncCollection = async (
       return (await applyMatchedLandedContent(currentSnapshot)).result;
     }
 
+    const hasRevertParseS3Ttl = Boolean(
+      getDeletableParseRawTextS3Key({
+        key: currentSnapshot.training.parse.rawTextS3Key,
+        fileId: currentSnapshot.fileId,
+        datasetId
+      })
+    );
+    const revertRepos: DialectAwareRepoToken[] = [
+      DatasetCollectionRepoToken,
+      DatasetDataRepoToken,
+      DatasetQaTrainingRepoToken,
+      ...(hasRevertParseS3Ttl ? [S3TtlRepoToken] : [])
+    ];
     const revertOutcome = await runInTransaction(
       async (tx) => {
         const latest = await readSyncTarget(tx);
         if (!hasMatchedContent(latest)) return null;
         return applyMatchedLandedContent(latest, tx);
       },
-      { dialect: 'mongo', timeoutScope: 'commit' }
+      { repos: revertRepos, timeoutScope: 'commit' }
     );
     if (revertOutcome) {
       if (revertOutcome.needsWakeup) {
@@ -672,7 +693,17 @@ export const syncCollection = async (
         );
         return { result: DatasetCollectionSyncResultEnum.success, needsWakeup: true };
       },
-      { dialect: 'mongo', timeoutScope: 'commit' }
+      {
+        repos: [
+          DatasetCollectionRepoToken,
+          DatasetDataRepoToken,
+          DatasetQaTrainingRepoToken,
+          UsageRepoToken,
+          UsageItemRepoToken,
+          S3TtlRepoToken
+        ],
+        timeoutScope: 'commit'
+      }
     );
   } catch (error) {
     if (!isDbTransactionOutcomeUnknownError(error)) {

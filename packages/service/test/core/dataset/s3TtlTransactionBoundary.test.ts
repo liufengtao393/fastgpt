@@ -1,0 +1,668 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DbConfigurationError } from '@fastgpt/dal/db/errors';
+import { coreOceanBaseDdls } from '@fastgpt/dal/db/repos/registry';
+import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
+import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
+import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
+import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
+import * as dalTransaction from '@fastgpt/dal/db/transaction';
+import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
+import { createEntityId } from '@fastgpt/global/common/string/entityId';
+import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
+import {
+  ChatFileTypeEnum,
+  ChatRoleEnum,
+  ChatSourceEnum,
+  ChatSourceTypeEnum
+} from '@fastgpt/global/core/chat/constants';
+import {
+  ChunkSettingModeEnum,
+  ChunkTriggerConfigTypeEnum,
+  DataChunkSplitModeEnum,
+  DatasetCollectionDataProcessModeEnum,
+  DatasetCollectionTypeEnum
+} from '@fastgpt/global/core/dataset/constants';
+import { DatasetDataIndexStageEnum } from '@fastgpt/global/core/dataset/data/constants';
+import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
+import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
+import { connectionMongo, Types } from '@fastgpt/service/common/mongo';
+import { S3Buckets } from '@fastgpt/service/common/s3/config/constants';
+import * as s3Utils from '@fastgpt/service/common/s3/utils';
+import { finalizeChatRound } from '@fastgpt/service/core/chat/saveChat';
+import { preChatRound } from '@fastgpt/service/core/chat/utils/prepare';
+import {
+  cleanupDeletedCollections,
+  createCollectionAndInsertData,
+  createCollections,
+  markCollectionsForDeletion
+} from '@fastgpt/service/core/dataset/collection/controller';
+import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
+import { createPendingDatasetData } from '@fastgpt/service/core/dataset/training/orchestration';
+import { getFakeUsers } from '@test/datas/users';
+import { getModelTestDefaults } from '@test/modelCache';
+import { insertAppDoc } from '@test/utils/appFixture';
+import { countChatItemDocs } from '@test/utils/chatItemFixture';
+import { countDatasetDataDocs, insertDatasetDataDocs } from '@test/utils/datasetDataFixture';
+
+const s3TtlDdls = coreOceanBaseDdls.filter((ddl) => ddl.includes('s3_ttls'));
+let sharedObHarness: OceanBaseTestHarness | undefined;
+let sharedObUrl: string | undefined;
+
+const restoreMongoRuntime = async () => {
+  await closeDbRuntime();
+  configureDalRuntime({ dialect: 'mongo' });
+};
+
+const withHybridOceanBaseMongoRuntime = async (fn: () => Promise<void>) => {
+  await closeDbRuntime();
+  try {
+    if (sharedObUrl) {
+      configureDalRuntime({
+        dialect: 'oceanbase',
+        mainWriteUrl: sharedObUrl,
+        requireLegacyMongo: true
+      });
+    } else {
+      configureDalRuntime({
+        dialect: 'oceanbase',
+        mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_hybrid_boundary',
+        requireLegacyMongo: true,
+        transactionRunner: async ({ execute }) => execute({ engine: 'oceanbase-hybrid' })
+      });
+    }
+    await fn();
+  } finally {
+    await restoreMongoRuntime();
+  }
+};
+
+const createTestDataset = async () => {
+  const { owner } = await getFakeUsers(1);
+  const defaults = getModelTestDefaults();
+  const dataset = await injectRepo(DatasetRepoToken).create({
+    data: {
+      teamId: String(owner.teamId),
+      tmbId: String(owner.tmbId),
+      name: 's3-ttl-boundary-dataset',
+      agentModelId: defaults.llm!.modelId,
+      vectorModelId: defaults.embedding!.modelId
+    }
+  });
+  return {
+    owner,
+    teamId: String(owner.teamId),
+    tmbId: String(owner.tmbId),
+    datasetId: String(dataset._id),
+    dataset
+  };
+};
+
+describe('PR OB-2 S3-TTL production transaction boundary', () => {
+  beforeAll(async () => {
+    const obUri = process.env.FASTGPT_TEST_OCEANBASE_URI?.trim();
+    if (!obUri) return;
+    sharedObHarness = await createOceanBaseTestHarness({
+      uri: obUri,
+      tables: ['s3_ttls'],
+      ddls: s3TtlDdls
+    });
+    const row = await sharedObHarness.db
+      .selectNoFrom((eb) => eb.fn<string>('DATABASE', []).as('db'))
+      .executeTakeFirstOrThrow();
+    const parsedUrl = new URL(obUri);
+    parsedUrl.pathname = `/${row.db}`;
+    sharedObUrl = parsedUrl.toString();
+    await restoreMongoRuntime();
+  }, 60_000);
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    if (getConfiguredDbRuntime()?.dialect !== 'mongo') {
+      await restoreMongoRuntime();
+    }
+  });
+
+  afterAll(async () => {
+    await closeDbRuntime();
+    await sharedObHarness?.close();
+    sharedObHarness = undefined;
+    sharedObUrl = undefined;
+    configureDalRuntime({ dialect: 'mongo' });
+  }, 60_000);
+
+  it('createCollections omits S3TtlRepoToken for folders and declares it for authorized S3 files', async () => {
+    const { teamId, tmbId, datasetId } = await createTestDataset();
+    const ownFileKey = `dataset/${datasetId}/owned-source.pdf`;
+    await injectRepo(S3TtlRepoToken).create({
+      minioKey: ownFileKey,
+      bucketName: S3Buckets.private,
+      expiredTime: new Date(Date.now() + 60_000)
+    });
+
+    const origRunInTransaction = dalTransaction.runInTransaction;
+    const txOptions: Array<Record<string, unknown>> = [];
+    const callbackStarted = vi.fn();
+    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
+      txOptions.push((options ?? {}) as Record<string, unknown>);
+      return origRunInTransaction((tx) => {
+        callbackStarted();
+        return fn(tx);
+      }, options);
+    });
+
+    await withHybridOceanBaseMongoRuntime(async () => {
+      // 1. 纯 Mongo 目录在混合模式下声明不含 S3TtlRepoToken 的显式 repos 并成功落库。
+      const [folder] = await createCollections({
+        collections: [
+          {
+            teamId,
+            tmbId,
+            datasetId,
+            name: 'hybrid-folder',
+            type: DatasetCollectionTypeEnum.folder
+          }
+        ]
+      });
+      expect(folder.name).toBe('hybrid-folder');
+      expect(txOptions[0]).not.toHaveProperty('dialect');
+      expect(txOptions[0]?.repos).toEqual(
+        expect.arrayContaining([DatasetCollectionRepoToken, DatasetRepoToken])
+      );
+      expect(txOptions[0]?.repos).not.toContain(S3TtlRepoToken);
+
+      // 2. 携带自有 S3 文件的集合声明 S3TtlRepoToken，在混合模式下进入回调前即 fail-closed 拒绝，零 Mongo 写入。
+      callbackStarted.mockClear();
+      await expect(
+        createCollections({
+          collections: [
+            {
+              teamId,
+              tmbId,
+              datasetId,
+              name: 'hybrid-s3-file',
+              type: DatasetCollectionTypeEnum.file,
+              fileId: ownFileKey
+            }
+          ]
+        })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(callbackStarted).not.toHaveBeenCalled();
+      expect(txOptions[1]).not.toHaveProperty('dialect');
+      expect(txOptions[1]?.repos).toContain(S3TtlRepoToken);
+      expect(
+        await connectionMongo.connection.collection('dataset_collections').countDocuments({
+          datasetId: new Types.ObjectId(datasetId),
+          name: 'hybrid-s3-file'
+        })
+      ).toBe(0);
+    });
+
+    // 3. 纯 Mongo 模式下同一 S3 文件集合创建成功并原子移除 S3 TTL。
+    const [created] = await createCollections({
+      collections: [
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          name: 'mongo-s3-file',
+          type: DatasetCollectionTypeEnum.file,
+          fileId: ownFileKey
+        }
+      ]
+    });
+    expect(created.fileId).toBe(ownFileKey);
+    await expect(
+      injectRepo(S3TtlRepoToken).findPendingKeys({
+        bucketName: S3Buckets.private,
+        keys: [ownFileKey]
+      })
+    ).resolves.toEqual([]);
+  });
+
+  it('createCollectionAndInsertData separates pure-Mongo link/text branches from S3 file/chunk-image branches', async () => {
+    const { teamId, tmbId, datasetId, dataset } = await createTestDataset();
+    const ownFileKey = `dataset/${datasetId}/insert-file.pdf`;
+    const chunkImagePrefixId = createEntityId();
+    const chunkImageKey = `dataset/${datasetId}/chunk-images/${chunkImagePrefixId}/file/${'a'.repeat(32)}.png`;
+    await injectRepo(S3TtlRepoToken).create({
+      minioKey: ownFileKey,
+      bucketName: S3Buckets.private,
+      expiredTime: new Date(Date.now() + 60_000)
+    });
+
+    const origRunInTransaction = dalTransaction.runInTransaction;
+    const txOptions: Array<Record<string, unknown>> = [];
+    const callbackStarted = vi.fn();
+    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
+      txOptions.push((options ?? {}) as Record<string, unknown>);
+      return origRunInTransaction((tx) => {
+        callbackStarted();
+        return fn(tx);
+      }, options);
+    });
+
+    const baseCollectionParams = {
+      teamId,
+      tmbId,
+      datasetId,
+      trainingType: DatasetCollectionDataProcessModeEnum.chunk,
+      chunkTriggerType: ChunkTriggerConfigTypeEnum.minSize,
+      chunkTriggerMinSize: 1000,
+      chunkSettingMode: ChunkSettingModeEnum.auto,
+      chunkSplitMode: DataChunkSplitModeEnum.paragraph,
+      chunkSize: 1024,
+      indexSize: 512,
+      customPdfParse: false
+    };
+
+    await withHybridOceanBaseMongoRuntime(async () => {
+      // 1. needsParse 的 link 集合无 S3 fileId：不声明 S3TtlRepoToken，混合模式成功。
+      const linkResult = await createCollectionAndInsertData({
+        dataset,
+        createCollectionParams: {
+          ...baseCollectionParams,
+          type: DatasetCollectionTypeEnum.link,
+          name: 'hybrid-link',
+          rawLink: 'https://example.com'
+        }
+      });
+      expect(linkResult.collectionId).toBeTruthy();
+      expect(txOptions.at(-1)?.repos).not.toContain(S3TtlRepoToken);
+
+      // 2. 纯文本 virtual 集合：不声明 S3TtlRepoToken，混合模式成功。
+      const textResult = await createCollectionAndInsertData({
+        dataset,
+        rawText: 'plain text content without s3 images',
+        createCollectionParams: {
+          ...baseCollectionParams,
+          type: DatasetCollectionTypeEnum.virtual,
+          name: 'hybrid-plain-text'
+        }
+      });
+      expect(textResult.results.insertLen).toBe(1);
+      expect(txOptions.at(-1)?.repos).not.toContain(S3TtlRepoToken);
+
+      // 3. 携带 S3 fileId 的集合：声明 S3TtlRepoToken，混合模式进回调前失败，零写入。
+      callbackStarted.mockClear();
+      await expect(
+        createCollectionAndInsertData({
+          dataset,
+          createCollectionParams: {
+            ...baseCollectionParams,
+            type: DatasetCollectionTypeEnum.file,
+            name: 'hybrid-file-fail',
+            fileId: ownFileKey
+          }
+        })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(callbackStarted).not.toHaveBeenCalled();
+      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+
+      // 4. 携带分块内嵌 S3 图片的集合：声明 S3TtlRepoToken，混合模式进回调前失败，零写入。
+      callbackStarted.mockClear();
+      await expect(
+        createCollectionAndInsertData({
+          dataset,
+          rawText: `chunk with inline image ![img](${chunkImageKey})`,
+          createCollectionParams: {
+            ...baseCollectionParams,
+            type: DatasetCollectionTypeEnum.virtual,
+            name: 'hybrid-chunk-img-fail',
+            chunkImagePrefixId
+          }
+        })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(callbackStarted).not.toHaveBeenCalled();
+      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+      expect(
+        await connectionMongo.connection.collection('dataset_collections').countDocuments({
+          datasetId: new Types.ObjectId(datasetId),
+          name: { $in: ['hybrid-file-fail', 'hybrid-chunk-img-fail'] }
+        })
+      ).toBe(0);
+    });
+
+    // 5. 纯 Mongo 模式下上述 S3 fileId 与分块内嵌图集合均成功落库。
+    const fileOk = await createCollectionAndInsertData({
+      dataset,
+      createCollectionParams: {
+        ...baseCollectionParams,
+        type: DatasetCollectionTypeEnum.file,
+        name: 'mongo-file-ok',
+        fileId: ownFileKey
+      }
+    });
+    expect(fileOk.collectionId).toBeTruthy();
+    await expect(
+      injectRepo(S3TtlRepoToken).findPendingKeys({
+        bucketName: S3Buckets.private,
+        keys: [ownFileKey]
+      })
+    ).resolves.toEqual([]);
+
+    const chunkImgOk = await createCollectionAndInsertData({
+      dataset,
+      rawText: `chunk with inline image ![img](${chunkImageKey})`,
+      createCollectionParams: {
+        ...baseCollectionParams,
+        type: DatasetCollectionTypeEnum.virtual,
+        name: 'mongo-chunk-img-ok',
+        chunkImagePrefixId
+      }
+    });
+    expect(chunkImgOk.results.insertLen).toBe(1);
+  });
+
+  it('createPendingDatasetData declares S3TtlRepoToken only when dataset S3 imageId is present', async () => {
+    const { teamId, tmbId, datasetId } = await createTestDataset();
+    const [collection] = await createCollections({
+      collections: [
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          name: 'pending-target',
+          type: DatasetCollectionTypeEnum.virtual
+        }
+      ]
+    });
+    const collectionId = String(collection._id);
+    const scope = { teamId, tmbId, datasetId, collectionId };
+    const imageKey = `dataset/${datasetId}/pending-img.png`;
+    await injectRepo(S3TtlRepoToken).create({
+      minioKey: imageKey,
+      bucketName: S3Buckets.private,
+      expiredTime: new Date(Date.now() + 60_000)
+    });
+
+    const origRunInTransaction = dalTransaction.runInTransaction;
+    const txOptions: Array<Record<string, unknown>> = [];
+    const callbackStarted = vi.fn();
+    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
+      txOptions.push((options ?? {}) as Record<string, unknown>);
+      return origRunInTransaction((tx) => {
+        callbackStarted();
+        return fn(tx);
+      }, options);
+    });
+
+    await withHybridOceanBaseMongoRuntime(async () => {
+      const textIds = await createPendingDatasetData({
+        scope,
+        data: [{ q: 'text-only chunk' }],
+        indexStatus: DatasetDataIndexStageEnum.index
+      });
+      expect(textIds).toHaveLength(1);
+      expect(txOptions[0]?.repos).toEqual([DatasetDataRepoToken]);
+
+      callbackStarted.mockClear();
+      await expect(
+        createPendingDatasetData({
+          scope,
+          data: [{ q: '', imageId: imageKey }],
+          indexStatus: DatasetDataIndexStageEnum.imageParse
+        })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(callbackStarted).not.toHaveBeenCalled();
+      expect(txOptions[1]?.repos).toEqual([DatasetDataRepoToken, S3TtlRepoToken]);
+      expect(await countDatasetDataDocs({ collectionId })).toBe(1);
+    });
+
+    const imageIds = await createPendingDatasetData({
+      scope,
+      data: [{ q: '', imageId: imageKey }],
+      indexStatus: DatasetDataIndexStageEnum.imageParse
+    });
+    expect(imageIds).toHaveLength(1);
+    await expect(
+      injectRepo(S3TtlRepoToken).findPendingKeys({
+        bucketName: S3Buckets.private,
+        keys: [imageKey]
+      })
+    ).resolves.toEqual([]);
+  });
+
+  it('markCollectionsForDeletion and cleanupDeletedCollections fail closed in hybrid mode and clean up in pure Mongo mode', async () => {
+    const { teamId, tmbId, datasetId } = await createTestDataset();
+    const ownFileKey = `dataset/${datasetId}/cleanup-file.pdf`;
+    const [collection] = await injectRepo(DatasetCollectionRepoToken).createMany({
+      items: [
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          name: 'cleanup-target',
+          nameSortKey: buildDatasetCollectionNameSortKey('cleanup-target'),
+          type: DatasetCollectionTypeEnum.file,
+          fileId: ownFileKey
+        }
+      ]
+    });
+    const collectionId = String(collection._id);
+    await insertDatasetDataDocs([
+      {
+        teamId,
+        tmbId,
+        datasetId,
+        collectionId,
+        q: 'chunk before cleanup',
+        chunkIndex: 0,
+        indexes: []
+      }
+    ]);
+
+    const origRunInTransaction = dalTransaction.runInTransaction;
+    const txOptions: Array<Record<string, unknown>> = [];
+    const callbackStarted = vi.fn();
+    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
+      txOptions.push((options ?? {}) as Record<string, unknown>);
+      return origRunInTransaction((tx) => {
+        callbackStarted();
+        return fn(tx);
+      }, options);
+    });
+
+    await withHybridOceanBaseMongoRuntime(async () => {
+      callbackStarted.mockClear();
+      await expect(
+        markCollectionsForDeletion({ teamId, datasetId, collectionIds: [collectionId] })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(callbackStarted).not.toHaveBeenCalled();
+      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+      expect(
+        await injectRepo(DatasetCollectionRepoToken).findById({ id: collectionId })
+      ).not.toBeNull();
+    });
+
+    await markCollectionsForDeletion({ teamId, datasetId, collectionIds: [collectionId] });
+    expect(await injectRepo(DatasetCollectionRepoToken).findById({ id: collectionId })).toBeNull();
+
+    await withHybridOceanBaseMongoRuntime(async () => {
+      callbackStarted.mockClear();
+      await expect(cleanupDeletedCollections({ teamId, datasetId })).rejects.toThrow(
+        DbConfigurationError
+      );
+      expect(callbackStarted).not.toHaveBeenCalled();
+      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+      expect(await countDatasetDataDocs({ collectionId })).toBe(1);
+    });
+
+    const scheduleDeletionSpy = vi.spyOn(s3Utils, 'scheduleS3Deletion');
+    await cleanupDeletedCollections({ teamId, datasetId });
+    expect(await countDatasetDataDocs({ collectionId })).toBe(0);
+    expect(scheduleDeletionSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        bucketName: 'private',
+        keys: [ownFileKey],
+        delayMs: 0
+      })
+    );
+  });
+
+  it('preChatRound and finalizeChatRound omit S3TtlRepoToken for text chats and declare it for file chats', async () => {
+    const { teamId, tmbId } = await createTestDataset();
+    const app = await insertAppDoc({
+      teamId,
+      tmbId,
+      name: 'Chat Boundary App',
+      type: AppTypeEnum.simple
+    });
+    const appId = String(app._id);
+    const chatFileKey = `chat/${appId}/attachment.txt`;
+    await injectRepo(S3TtlRepoToken).create({
+      minioKey: chatFileKey,
+      bucketName: S3Buckets.private,
+      expiredTime: new Date(Date.now() + 60_000)
+    });
+
+    const origRunInTransaction = dalTransaction.runInTransaction;
+    const txOptions: Array<Record<string, unknown>> = [];
+    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
+      txOptions.push((options ?? {}) as Record<string, unknown>);
+      return origRunInTransaction(fn, options);
+    });
+
+    const baseChatArgs = {
+      teamId,
+      tmbId,
+      sourceType: ChatSourceTypeEnum.app,
+      sourceId: appId,
+      source: ChatSourceEnum.online,
+      nodes: [
+        {
+          nodeId: 'start',
+          name: 'start',
+          flowNodeType: FlowNodeTypeEnum.workflowStart,
+          inputs: [],
+          outputs: []
+        }
+      ],
+      aiContent: {
+        obj: ChatRoleEnum.AI as const,
+        value: [{ text: { content: 'ok' } }]
+      },
+      durationSeconds: 1
+    };
+
+    await withHybridOceanBaseMongoRuntime(async () => {
+      const textChatId = createEntityId();
+      const textDataId = createEntityId();
+      const prepared = await preChatRound({
+        ...baseChatArgs,
+        chatId: textChatId,
+        responseChatItemId: textDataId,
+        userContent: {
+          dataId: textDataId,
+          obj: ChatRoleEnum.Human,
+          value: [{ text: { content: 'hello' } }]
+        }
+      });
+      try {
+        await finalizeChatRound({
+          ...baseChatArgs,
+          chatId: prepared.chatId,
+          userContent: {
+            dataId: textDataId,
+            obj: ChatRoleEnum.Human,
+            value: [{ text: { content: 'hello' } }]
+          },
+          aiContent: {
+            ...baseChatArgs.aiContent,
+            dataId: textDataId
+          }
+        });
+        await prepared.titleGeneration;
+      } finally {
+        await prepared.releaseGenerationLease?.();
+      }
+      expect(await countChatItemDocs({ chatId: textChatId })).toBe(2);
+      expect(txOptions.every((opts) => !(opts.repos as unknown[])?.includes(S3TtlRepoToken))).toBe(
+        true
+      );
+
+      const fileChatId = createEntityId();
+      const fileDataId = createEntityId();
+      await expect(
+        preChatRound({
+          ...baseChatArgs,
+          chatId: fileChatId,
+          responseChatItemId: fileDataId,
+          userContent: {
+            dataId: fileDataId,
+            obj: ChatRoleEnum.Human,
+            value: [
+              {
+                file: {
+                  type: ChatFileTypeEnum.file,
+                  name: 'attachment.txt',
+                  url: '',
+                  key: chatFileKey
+                }
+              }
+            ]
+          }
+        })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(await countChatItemDocs({ chatId: fileChatId })).toBe(0);
+      expect(txOptions.at(-1)?.repos).toContain(S3TtlRepoToken);
+    });
+
+    const mongoFileChatId = createEntityId();
+    const mongoFileDataId = createEntityId();
+    const preparedMongo = await preChatRound({
+      ...baseChatArgs,
+      chatId: mongoFileChatId,
+      responseChatItemId: mongoFileDataId,
+      userContent: {
+        dataId: mongoFileDataId,
+        obj: ChatRoleEnum.Human,
+        value: [
+          {
+            file: {
+              type: ChatFileTypeEnum.file,
+              name: 'attachment.txt',
+              url: '',
+              key: chatFileKey
+            }
+          }
+        ]
+      }
+    });
+    try {
+      await finalizeChatRound({
+        ...baseChatArgs,
+        chatId: preparedMongo.chatId,
+        userContent: {
+          dataId: mongoFileDataId,
+          obj: ChatRoleEnum.Human,
+          value: [
+            {
+              file: {
+                type: ChatFileTypeEnum.file,
+                name: 'attachment.txt',
+                url: '',
+                key: chatFileKey
+              }
+            }
+          ]
+        },
+        aiContent: {
+          ...baseChatArgs.aiContent,
+          dataId: mongoFileDataId
+        }
+      });
+      await preparedMongo.titleGeneration;
+    } finally {
+      await preparedMongo.releaseGenerationLease?.();
+    }
+    expect(await countChatItemDocs({ chatId: mongoFileChatId })).toBe(2);
+    await expect(
+      injectRepo(S3TtlRepoToken).findPendingKeys({
+        bucketName: S3Buckets.private,
+        keys: [chatFileKey]
+      })
+    ).resolves.toEqual([]);
+  });
+});
