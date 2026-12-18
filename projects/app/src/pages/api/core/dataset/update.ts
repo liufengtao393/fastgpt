@@ -231,6 +231,7 @@ async function handler(req: ApiRequestProps<UpdateDatasetBody>) {
   });
 
   const datasetRepo = injectRepo(DatasetRepoToken);
+  const hasManagedAvatarChange = S3AvatarSource.needsManagedAvatarRefresh(avatar, dataset.avatar);
   const onUpdate = async (tx: DbSession) => {
     // 资源范围以 dataset 归属为准：root 可以跨团队，用 header 的 teamId 锁不到目标库。
     const datasetTeamId = String(dataset.teamId);
@@ -362,7 +363,9 @@ async function handler(req: ApiRequestProps<UpdateDatasetBody>) {
       });
     }
 
-    await getS3AvatarSource().refreshAvatar(avatar, dataset.avatar, tx);
+    if (hasManagedAvatarChange) {
+      await getS3AvatarSource().refreshAvatar(avatar, dataset.avatar, tx);
+    }
   };
 
   const mayEnableCollectionPermission =
@@ -370,7 +373,6 @@ async function handler(req: ApiRequestProps<UpdateDatasetBody>) {
     dataset.collectionPermissionEnabled !== true &&
     (apiDatasetServer?.permissionSync === true ||
       dataset.apiDatasetServer?.permissionSync === true);
-  const hasManagedAvatarChange = S3AvatarSource.needsManagedAvatarRefresh(avatar, dataset.avatar);
   const repos: DialectAwareRepoToken[] = [
     DatasetRepoToken,
     ...(syncAll !== undefined || mayEnableCollectionPermission ? [DatasetCollectionRepoToken] : []),

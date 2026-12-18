@@ -262,28 +262,16 @@ vi.mock('@fastgpt/service/common/s3/buckets/private', () => ({
 }));
 
 // Mock S3 source modules
-vi.mock('@fastgpt/service/common/s3/sources/avatar', () => {
+vi.mock('@fastgpt/service/common/s3/sources/avatar', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@fastgpt/service/common/s3/sources/avatar')>();
   const prefix = '/api/system/img/';
-  const extractManagedKey = (avatar?: string | null) => {
-    if (!avatar || !avatar.startsWith(prefix)) return null;
-    const key = avatar.slice(prefix.length);
-    return key.startsWith('avatar/') ? key : null;
-  };
-  const needsManagedAvatarRefresh = (newAvatar?: string | null, oldAvatar?: string) => {
-    if (newAvatar === undefined || newAvatar === '' || newAvatar === oldAvatar) return false;
-    return Boolean(
-      (newAvatar !== null && extractManagedKey(newAvatar)) ||
-      (oldAvatar && extractManagedKey(oldAvatar))
-    );
-  };
   return {
-    S3AvatarSource: {
-      extractManagedKey,
-      needsManagedAvatarRefresh
-    },
+    ...actual,
     getS3AvatarSource: vi.fn(() => ({
       prefix,
-      extractManagedKey: vi.fn(extractManagedKey),
+      extractManagedKey: vi.fn((avatar?: string | null) =>
+        actual.S3AvatarSource.extractManagedKey(avatar)
+      ),
       createUploadAvatarURL: vi.fn().mockResolvedValue({
         url: 'http://localhost:9000/mock-bucket',
         fields: { key: 'mock-key' },

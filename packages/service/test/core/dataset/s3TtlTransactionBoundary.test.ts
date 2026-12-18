@@ -24,8 +24,7 @@ import {
   ChunkTriggerConfigTypeEnum,
   DataChunkSplitModeEnum,
   DatasetCollectionDataProcessModeEnum,
-  DatasetCollectionTypeEnum,
-  TrainingModeEnum
+  DatasetCollectionTypeEnum
 } from '@fastgpt/global/core/dataset/constants';
 import { DatasetDataIndexStageEnum } from '@fastgpt/global/core/dataset/data/constants';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
@@ -39,15 +38,13 @@ import {
   cleanupDeletedCollections,
   createCollectionAndInsertData,
   createCollections,
-  markCollectionsForDeletion,
-  resolveCreateCollectionAndInsertTxRepos
+  markCollectionsForDeletion
 } from '@fastgpt/service/core/dataset/collection/controller';
 import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
 import * as synonymService from '@fastgpt/service/core/dataset/synonym/service';
 import {
   appendDatasetIndexTraining,
-  createPendingDatasetData,
-  resolveAppendDatasetIndexTrainingTxRepos
+  createPendingDatasetData
 } from '@fastgpt/service/core/dataset/training/orchestration';
 import { serviceEnv } from '@fastgpt/service/env';
 import { getFakeUsers } from '@test/datas/users';
@@ -676,32 +673,8 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
     ).resolves.toEqual([]);
   });
 
-  it('preloads synonym version outside self-started transactions and exposes synonym repos when requested', async () => {
-    expect(
-      resolveAppendDatasetIndexTrainingTxRepos({ hasWork: true, hasS3Ttl: false })
-    ).not.toContain(DatasetSynonymRepoToken);
-    expect(
-      resolveAppendDatasetIndexTrainingTxRepos({
-        hasWork: true,
-        hasS3Ttl: false,
-        includeSynonymRepos: true
-      })
-    ).toEqual(expect.arrayContaining([DatasetSynonymRepoToken, DatasetSynonymMappingRepoToken]));
-
+  it('preloads synonym version outside self-started transactions without declaring synonym repos', async () => {
     const { teamId, tmbId, datasetId, dataset } = await createTestDataset();
-    expect(
-      resolveCreateCollectionAndInsertTxRepos({
-        datasetId,
-        trainingMode: TrainingModeEnum.chunk,
-        includeSynonymRepos: true
-      })
-    ).toEqual(expect.arrayContaining([DatasetSynonymRepoToken, DatasetSynonymMappingRepoToken]));
-    expect(
-      resolveCreateCollectionAndInsertTxRepos({
-        datasetId,
-        trainingMode: TrainingModeEnum.chunk
-      })
-    ).not.toContain(DatasetSynonymRepoToken);
 
     const [collection] = await createCollections({
       collections: [
@@ -754,6 +727,9 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
       expect(appendRes.insertLen).toBe(1);
       expect(synonymSpy).toHaveBeenCalledTimes(1);
       expect(events).toEqual(['synonym-read', 'tx-start', 'tx-body-start', 'tx-body-end']);
+      expect(txRepos[0]).toEqual(
+        expect.arrayContaining([DatasetCollectionRepoToken, DatasetDataRepoToken])
+      );
       expect(txRepos[0]).not.toContain(DatasetSynonymRepoToken);
       expect(txRepos[0]).not.toContain(DatasetSynonymMappingRepoToken);
       const savedAppendDoc = await connectionMongo.connection
@@ -792,12 +768,41 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
         'tx-body-start',
         'tx-body-end'
       ]);
+      expect(txRepos.at(-1)).toEqual(
+        expect.arrayContaining([DatasetCollectionRepoToken, DatasetDataRepoToken])
+      );
       expect(txRepos.at(-1)).not.toContain(DatasetSynonymRepoToken);
       expect(txRepos.at(-1)).not.toContain(DatasetSynonymMappingRepoToken);
       const savedCreatedDoc = await connectionMongo.connection
         .collection('dataset_datas')
         .findOne({ collectionId: new Types.ObjectId(createRes.collectionId) });
       expect(savedCreatedDoc?.synonymVersion).toBe(7);
+
+      // 外部 tx 回调仅消费事务拥有者传入的版本号，不再访问同义词仓储。
+      synonymSpy.mockClear();
+      const externalTxRes = await origRunInTransaction(
+        (tx) =>
+          appendDatasetIndexTraining(
+            {
+              teamId,
+              tmbId,
+              datasetId,
+              collectionId: String(collection._id),
+              vectorModelId: defaults.embedding!.modelId,
+              agentModelId: defaults.llm!.modelId,
+              synonymVersion: 9,
+              data: [{ q: 'external tx synonym chunk' }]
+            },
+            tx
+          ),
+        { repos: [DatasetCollectionRepoToken, DatasetDataRepoToken] }
+      );
+      expect(externalTxRes.insertLen).toBe(1);
+      expect(synonymSpy).not.toHaveBeenCalled();
+      const savedExternalDoc = await connectionMongo.connection
+        .collection('dataset_datas')
+        .findOne({ _id: new Types.ObjectId(externalTxRes.dataIds[0]) });
+      expect(savedExternalDoc?.synonymVersion).toBe(9);
     } finally {
       Object.assign(serviceEnv, { DATASET_SYNONYM_ENABLED: prevEnabled });
     }

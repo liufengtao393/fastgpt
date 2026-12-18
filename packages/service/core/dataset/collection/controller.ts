@@ -142,24 +142,20 @@ export const resolveCreateCollectionAndInsertTxRepos = ({
   fileId,
   tags,
   hasDataS3Ttl = false,
-  trainingMode,
-  includeSynonymRepos = false
+  trainingMode
 }: {
   datasetId: string;
   fileId?: string;
   tags?: CreateOneCollectionParams['tags'];
   hasDataS3Ttl?: boolean;
   trainingMode?: TrainingModeEnum;
-  /** 外部事务调用方未预传 synonymVersion 时，透传给索引训练事务列表补齐双同义词仓储。 */
-  includeSynonymRepos?: boolean;
 }): DialectAwareRepoToken[] => {
   const trainingRepos: DialectAwareRepoToken[] = trainingMode
     ? trainingMode === TrainingModeEnum.qa
       ? [UsageRepoToken, UsageItemRepoToken, DatasetQaTrainingRepoToken]
       : resolveAppendDatasetIndexTrainingTxRepos({
           hasWork: true,
-          hasS3Ttl: false,
-          includeSynonymRepos
+          hasS3Ttl: false
         })
     : [UsageRepoToken, UsageItemRepoToken];
   return dedupeTxRepos([

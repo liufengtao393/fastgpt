@@ -220,6 +220,27 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
         '/icon/logo.svg',
         expect.anything()
       );
+      refreshAvatarSpy.mockClear();
+
+      await withHybridOceanBaseMongoRuntime(async () => {
+        const sameAvatarCallIndex = txCalls.length;
+        const sameAvatarOk = await Call(datasetUpdateHandler, {
+          auth: owner,
+          body: {
+            id: createdDatasetId,
+            name: 'managed-avatar-dataset-renamed',
+            avatar: managedAvatarUrl
+          }
+        });
+        expect(sameAvatarOk.code).toBe(200);
+        const sameAvatarTxs = txCalls.slice(sameAvatarCallIndex);
+        expect(sameAvatarTxs.length).toBeGreaterThanOrEqual(1);
+        expect(sameAvatarTxs.every((c) => !c.repos.includes(S3TtlRepoToken))).toBe(true);
+        expect(refreshAvatarSpy).not.toHaveBeenCalled();
+        const persisted = await injectRepo(DatasetRepoToken).findById({ id: createdDatasetId });
+        expect(persisted?.name).toBe('managed-avatar-dataset-renamed');
+        expect(persisted?.avatar).toBe(managedAvatarUrl);
+      });
     } finally {
       refreshAvatarSpy.mockRestore();
       if (origAvatarSourceImpl) {

@@ -4,8 +4,6 @@ import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollect
 import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
 import type { DatasetDataTrainingWorkMode } from '@fastgpt/dal/db/repos/datasetData/repo.type';
 import { DatasetQaTrainingRepoToken } from '@fastgpt/dal/db/repos/datasetQaTraining/repo';
-import { DatasetSynonymRepoToken } from '@fastgpt/dal/db/repos/datasetSynonym/repo';
-import { DatasetSynonymMappingRepoToken } from '@fastgpt/dal/db/repos/datasetSynonymMapping/repo';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { UsageRepoToken } from '@fastgpt/dal/db/repos/usage/repo';
 import { UsageItemRepoToken } from '@fastgpt/dal/db/repos/usageItem/repo';
@@ -440,22 +438,19 @@ export const ensureDatasetCollectionTraining = async (
   }
 };
 
-/** 预声明普通索引训练追加事务依赖；未在事务外预读同义词快照时显式纳入双同义词仓储。 */
+/** 预声明普通索引训练追加事务依赖；同义词快照由事务拥有者在入事务前预读。 */
 export const resolveAppendDatasetIndexTrainingTxRepos = ({
   hasWork,
-  hasS3Ttl,
-  includeSynonymRepos = false
+  hasS3Ttl
 }: {
   hasWork: boolean;
   hasS3Ttl: boolean;
-  includeSynonymRepos?: boolean;
 }): DialectAwareRepoToken[] => [
   DatasetCollectionRepoToken,
   UsageRepoToken,
   UsageItemRepoToken,
   ...(hasWork ? [DatasetDataRepoToken] : []),
-  ...(hasS3Ttl ? [S3TtlRepoToken] : []),
-  ...(includeSynonymRepos ? [DatasetSynonymRepoToken, DatasetSynonymMappingRepoToken] : [])
+  ...(hasS3Ttl ? [S3TtlRepoToken] : [])
 ];
 
 /** 追加普通索引或增强，集合状态和待处理分块一起提交。 */
@@ -480,7 +475,7 @@ export const appendDatasetIndexTraining = async (
     vlmModel?: LLMModelDataType;
     vlmModelConfigured?: boolean;
     supportImageEmbedding?: boolean;
-    /** 事务外预读的同义词版本号；传入时事务回调内不再访问同义词仓储。 */
+    /** 事务拥有者在入事务前预读的同义词版本号；事务回调仅消费该值，不访问同义词仓储。 */
     synonymVersion?: number;
   },
   tx?: DbSession
@@ -497,8 +492,7 @@ export const appendDatasetIndexTraining = async (
 
   const append = async (
     activeTx: DbSession,
-    preloadedSynonymVersion: number | undefined,
-    synonymAlreadyResolved: boolean
+    resolvedSynonymVersion: number | undefined
   ): Promise<DatasetTrainingAppendResultType> => {
     await ensureDatasetCollectionTraining(
       { ...admission, hasWork: dataToIndex.length > 0 },
@@ -515,11 +509,6 @@ export const appendDatasetIndexTraining = async (
       tx: activeTx
     });
 
-    const resolvedSynonymVersion = synonymAlreadyResolved
-      ? preloadedSynonymVersion
-      : serviceEnv.DATASET_SYNONYM_ENABLED
-        ? (await getDatasetSynonymTransformContext({ teamId, datasetId }))?.version
-        : undefined;
     const dataIds = await createPendingDatasetData(
       {
         scope: { teamId, tmbId, datasetId, collectionId },
@@ -533,11 +522,10 @@ export const appendDatasetIndexTraining = async (
     return { insertLen: dataIds.length, dataIds };
   };
 
-  // 外部事务调用方可能未预读同义词版本，保留事务内读取以维持兼容。
-  if (tx) return append(tx, synonymVersion, synonymVersion !== undefined);
+  if (tx) return append(tx, synonymVersion);
 
   // 自启事务前预读同义词快照，避免把同义词仓储读入混合方言事务回调。
-  const preloadedSynonymVersion =
+  const resolvedSynonymVersion =
     dataToIndex.length > 0 && synonymVersion === undefined && serviceEnv.DATASET_SYNONYM_ENABLED
       ? (await getDatasetSynonymTransformContext({ teamId, datasetId }))?.version
       : synonymVersion;
@@ -548,7 +536,7 @@ export const appendDatasetIndexTraining = async (
     hasWork: dataToIndex.length > 0,
     hasS3Ttl
   });
-  return runInTransaction((activeTx) => append(activeTx, preloadedSynonymVersion, true), {
+  return runInTransaction((activeTx) => append(activeTx, resolvedSynonymVersion), {
     repos
   });
 };
