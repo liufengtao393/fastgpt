@@ -1,0 +1,689 @@
+import { sql, type Kysely, type Selectable } from 'kysely';
+import { createEntityId } from '@fastgpt/global/common/string/entityId';
+import { isPlainRecord } from '@fastgpt/global/common/system/utils';
+import { OceanBaseRepositoryBase } from '../../../oceanbase/base';
+import { clampQueryLimit, dedupeNonEmptyStrings, PersistedDateSchema } from '../../../parse';
+import type { DbRuntime } from '../../../runtime';
+import type { DbSession } from '../../../types';
+import {
+  CreateS3TtlBatchKeysInputSchema,
+  CreateS3TtlInputSchema,
+  CreateS3TtlPrefixesInputSchema,
+  CreateS3TtlPrefixInputSchema,
+  DeleteS3TtlByKeysInputSchema,
+  ExtendS3TtlExpirationInputSchema,
+  FindExpiredS3TtlInputSchema,
+  FindPendingS3TtlKeysInputSchema,
+  FindS3TtlKeysByPrefixInputSchema,
+  S3_TTL_BATCH_KEYS_CHUNK_SIZE,
+  S3MultipartUploadKeyInputSchema,
+  S3TtlClaimedForDeletionError,
+  S3TtlDomainSchema,
+  S3TtlExpiredCursorSchema,
+  S3TtlKeyInputSchema,
+  type CreateS3TtlBatchKeysInput,
+  type CreateS3TtlInput,
+  type CreateS3TtlPrefixesInput,
+  type CreateS3TtlPrefixInput,
+  type DeleteS3TtlByKeysInput,
+  type ExtendS3TtlExpirationInput,
+  type FindExpiredS3TtlInput,
+  type FindPendingS3TtlKeysInput,
+  type FindS3TtlKeysByPrefixInput,
+  type S3MultipartFinalizeStatus,
+  type S3MultipartUploadKeyInput,
+  type S3TtlDomainDTO,
+  type S3TtlExpiredBatchResult,
+  type S3TtlIdParams,
+  type S3TtlKeyInput,
+  type S3TtlKeysByPrefixPage,
+  type S3TtlRepository
+} from '../repo.type';
+import { S3TtlTableName, type S3TtlDatabase, type S3TtlOceanBaseRow } from './table';
+
+const parseJsonColumn = (value: unknown): unknown => {
+  if (typeof value !== 'string') {
+    return value;
+  }
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return value;
+  }
+};
+
+/** S3Ttl 仓储的 OceanBase（Kysely + mysql2）策略实现。 */
+export class OceanBaseS3TtlRepository
+  extends OceanBaseRepositoryBase<S3TtlDatabase, typeof S3TtlTableName, typeof S3TtlDomainSchema>
+  implements S3TtlRepository
+{
+  constructor(runtime?: DbRuntime) {
+    super({
+      tableName: S3TtlTableName,
+      readSchema: S3TtlDomainSchema,
+      runtime
+    });
+  }
+
+  private mapRow(row: Selectable<S3TtlOceanBaseRow>) {
+    const parsedKeys = row.keys_json !== null ? parseJsonColumn(row.keys_json) : undefined;
+    const parsedMultipart =
+      row.multipart_json !== null ? parseJsonColumn(row.multipart_json) : undefined;
+    const multipart = (() => {
+      if (parsedMultipart !== undefined) {
+        if (isPlainRecord(parsedMultipart)) {
+          return {
+            ...parsedMultipart,
+            ...(row.multipart_upload_id !== null ? { uploadId: row.multipart_upload_id } : {})
+          };
+        }
+        return parsedMultipart;
+      }
+      if (row.multipart_upload_id !== null) {
+        return { uploadId: row.multipart_upload_id };
+      }
+      return undefined;
+    })();
+
+    return {
+      _id: row._id,
+      bucketName: row.bucket_name,
+      minioKey: row.minio_key,
+      keys: parsedKeys,
+      prefixKey: row.prefix_key,
+      expiredTime: row.expired_time,
+      multipart
+    };
+  }
+
+  private async readUtcServerTime(executor: Kysely<S3TtlDatabase>): Promise<Date> {
+    const row = await executor
+      .selectNoFrom(() => sql<Date>`UTC_TIMESTAMP(3)`.as('db_now'))
+      .executeTakeFirstOrThrow();
+    return PersistedDateSchema.parse(row.db_now);
+  }
+
+  async create({ tx, ...input }: CreateS3TtlInput & { tx?: DbSession }): Promise<S3TtlDomainDTO> {
+    const executor = this.db(tx);
+    const parsed = CreateS3TtlInputSchema.parse(input);
+    const id = createEntityId();
+
+    await this.withUniqueConflict(() =>
+      executor
+        .insertInto(S3TtlTableName)
+        .values({
+          _id: id,
+          bucket_name: parsed.bucketName,
+          minio_key: parsed.minioKey,
+          keys_json: null,
+          prefix_key: null,
+          expired_time: parsed.expiredTime,
+          multipart_upload_id: parsed.multipart?.uploadId ?? null,
+          multipart_json: parsed.multipart !== undefined ? JSON.stringify(parsed.multipart) : null,
+          deleting: 0
+        })
+        .execute()
+    );
+
+    return this.parseRow({
+      _id: id,
+      bucketName: parsed.bucketName,
+      minioKey: parsed.minioKey,
+      expiredTime: parsed.expiredTime,
+      ...(parsed.multipart !== undefined ? { multipart: parsed.multipart } : {})
+    });
+  }
+
+  async createBatchKeys({
+    tx,
+    ...input
+  }: CreateS3TtlBatchKeysInput & { tx?: DbSession }): Promise<S3TtlDomainDTO[]> {
+    const executor = this.db(tx);
+    const parsed = CreateS3TtlBatchKeysInputSchema.parse(input);
+    const keys = dedupeNonEmptyStrings(parsed.keys);
+    if (keys.length === 0) {
+      return [];
+    }
+
+    const entries: Array<{
+      id: string;
+      bucketName: string;
+      keys: string[];
+      expiredTime: Date;
+    }> = [];
+    for (let i = 0; i < keys.length; i += S3_TTL_BATCH_KEYS_CHUNK_SIZE) {
+      entries.push({
+        id: createEntityId(),
+        bucketName: parsed.bucketName,
+        keys: keys.slice(i, i + S3_TTL_BATCH_KEYS_CHUNK_SIZE),
+        expiredTime: parsed.expiredTime
+      });
+    }
+
+    for (const chunk of this.chunkBatch(entries)) {
+      await this.withUniqueConflict(() =>
+        executor
+          .insertInto(S3TtlTableName)
+          .values(
+            chunk.map((entry) => ({
+              _id: entry.id,
+              bucket_name: entry.bucketName,
+              minio_key: null,
+              keys_json: JSON.stringify(entry.keys),
+              prefix_key: null,
+              expired_time: entry.expiredTime,
+              multipart_upload_id: null,
+              multipart_json: null,
+              deleting: 0
+            }))
+          )
+          .execute()
+      );
+    }
+
+    return entries.map((entry) =>
+      this.parseRow({
+        _id: entry.id,
+        bucketName: entry.bucketName,
+        keys: entry.keys,
+        expiredTime: entry.expiredTime
+      })
+    );
+  }
+
+  async createPrefix({
+    tx,
+    ...input
+  }: CreateS3TtlPrefixInput & { tx?: DbSession }): Promise<S3TtlDomainDTO> {
+    const executor = this.db(tx);
+    const parsed = CreateS3TtlPrefixInputSchema.parse(input);
+    const id = createEntityId();
+
+    await this.withUniqueConflict(() =>
+      executor
+        .insertInto(S3TtlTableName)
+        .values({
+          _id: id,
+          bucket_name: parsed.bucketName,
+          minio_key: null,
+          keys_json: null,
+          prefix_key: parsed.prefixKey,
+          expired_time: parsed.expiredTime,
+          multipart_upload_id: null,
+          multipart_json: null,
+          deleting: 0
+        })
+        .execute()
+    );
+
+    return this.parseRow({
+      _id: id,
+      bucketName: parsed.bucketName,
+      prefixKey: parsed.prefixKey,
+      expiredTime: parsed.expiredTime
+    });
+  }
+
+  async createPrefixes({
+    tx,
+    ...input
+  }: CreateS3TtlPrefixesInput & { tx?: DbSession }): Promise<S3TtlDomainDTO[]> {
+    const executor = this.db(tx);
+    const parsed = CreateS3TtlPrefixesInputSchema.parse(input);
+    const prefixKeys = dedupeNonEmptyStrings(parsed.prefixKeys);
+    if (prefixKeys.length === 0) {
+      return [];
+    }
+
+    const entries = prefixKeys.map((prefixKey) => ({
+      id: createEntityId(),
+      bucketName: parsed.bucketName,
+      prefixKey,
+      expiredTime: parsed.expiredTime
+    }));
+
+    for (const chunk of this.chunkBatch(entries)) {
+      await this.withUniqueConflict(() =>
+        executor
+          .insertInto(S3TtlTableName)
+          .values(
+            chunk.map((entry) => ({
+              _id: entry.id,
+              bucket_name: entry.bucketName,
+              minio_key: null,
+              keys_json: null,
+              prefix_key: entry.prefixKey,
+              expired_time: entry.expiredTime,
+              multipart_upload_id: null,
+              multipart_json: null,
+              deleting: 0
+            }))
+          )
+          .execute()
+      );
+    }
+
+    return entries.map((entry) =>
+      this.parseRow({
+        _id: entry.id,
+        bucketName: entry.bucketName,
+        prefixKey: entry.prefixKey,
+        expiredTime: entry.expiredTime
+      })
+    );
+  }
+
+  async extendExpirationUpsert({
+    tx,
+    ...input
+  }: ExtendS3TtlExpirationInput & { tx?: DbSession }): Promise<void> {
+    const executor = this.db(tx);
+    const parsed = ExtendS3TtlExpirationInputSchema.parse(input);
+
+    // 仅更新同 key 的普通对象 TTL（排除带分片标记记录），单调取 GREATEST 延长到期时间。
+    const updateRes = await executor
+      .updateTable(S3TtlTableName)
+      .set({
+        expired_time: sql<Date>`GREATEST(\`expired_time\`, ${parsed.expiredTime})`
+      })
+      .where('bucket_name', '=', parsed.bucketName)
+      .where('minio_key', '=', parsed.minioKey)
+      .where('multipart_upload_id', 'is', null)
+      .where('multipart_json', 'is', null)
+      .limit(1)
+      .executeTakeFirst();
+
+    if (Number(updateRes.numUpdatedRows ?? 0n) === 0) {
+      await this.withUniqueConflict(() =>
+        executor
+          .insertInto(S3TtlTableName)
+          .values({
+            _id: createEntityId(),
+            bucket_name: parsed.bucketName,
+            minio_key: parsed.minioKey,
+            keys_json: null,
+            prefix_key: null,
+            expired_time: parsed.expiredTime,
+            multipart_upload_id: null,
+            multipart_json: null,
+            deleting: 0
+          })
+          .execute()
+      );
+    }
+  }
+
+  async expireNowUpsert({
+    tx,
+    ...input
+  }: ExtendS3TtlExpirationInput & { tx?: DbSession }): Promise<S3TtlDomainDTO> {
+    const executor = this.db(tx);
+    const parsed = ExtendS3TtlExpirationInputSchema.parse(input);
+
+    const updateRes = await executor
+      .updateTable(S3TtlTableName)
+      .set({
+        expired_time: sql<Date>`LEAST(\`expired_time\`, ${parsed.expiredTime})`
+      })
+      .where('bucket_name', '=', parsed.bucketName)
+      .where('minio_key', '=', parsed.minioKey)
+      .where('multipart_upload_id', 'is', null)
+      .where('multipart_json', 'is', null)
+      .limit(1)
+      .executeTakeFirst();
+
+    if (Number(updateRes.numUpdatedRows ?? 0n) >= 1) {
+      const updated = await executor
+        .selectFrom(S3TtlTableName)
+        .selectAll()
+        .where('bucket_name', '=', parsed.bucketName)
+        .where('minio_key', '=', parsed.minioKey)
+        .where('multipart_upload_id', 'is', null)
+        .where('multipart_json', 'is', null)
+        .limit(1)
+        .executeTakeFirst();
+      return this.parseRow(updated !== undefined ? this.mapRow(updated) : undefined);
+    }
+
+    const id = createEntityId();
+    await this.withUniqueConflict(() =>
+      executor
+        .insertInto(S3TtlTableName)
+        .values({
+          _id: id,
+          bucket_name: parsed.bucketName,
+          minio_key: parsed.minioKey,
+          keys_json: null,
+          prefix_key: null,
+          expired_time: parsed.expiredTime,
+          multipart_upload_id: null,
+          multipart_json: null,
+          deleting: 0
+        })
+        .execute()
+    );
+
+    return this.parseRow({
+      _id: id,
+      bucketName: parsed.bucketName,
+      minioKey: parsed.minioKey,
+      expiredTime: parsed.expiredTime
+    });
+  }
+
+  async finalizeMultipartUpload({
+    tx,
+    ...input
+  }: S3MultipartUploadKeyInput & { tx?: DbSession }): Promise<S3MultipartFinalizeStatus> {
+    const executor = this.db(tx);
+    const parsed = S3MultipartUploadKeyInputSchema.parse(input);
+
+    const unsetRes = await executor
+      .updateTable(S3TtlTableName)
+      .set({
+        multipart_upload_id: null,
+        multipart_json: null
+      })
+      .where('bucket_name', '=', parsed.bucketName)
+      .where('minio_key', '=', parsed.minioKey)
+      .where('multipart_upload_id', '=', parsed.uploadId)
+      .limit(1)
+      .executeTakeFirst();
+
+    if (Number(unsetRes.numUpdatedRows ?? 0n) === 1) {
+      return 'finalized';
+    }
+
+    const stillPending = await executor
+      .selectFrom(S3TtlTableName)
+      .select('_id')
+      .where('bucket_name', '=', parsed.bucketName)
+      .where('minio_key', '=', parsed.minioKey)
+      .where('multipart_upload_id', '=', parsed.uploadId)
+      .limit(1)
+      .executeTakeFirst();
+    if (stillPending !== undefined) {
+      return 'pending_multipart';
+    }
+
+    const alreadyFinalized = await executor
+      .selectFrom(S3TtlTableName)
+      .select('_id')
+      .where('bucket_name', '=', parsed.bucketName)
+      .where('minio_key', '=', parsed.minioKey)
+      .where('multipart_upload_id', 'is', null)
+      .where('multipart_json', 'is', null)
+      .limit(1)
+      .executeTakeFirst();
+    if (alreadyFinalized !== undefined) {
+      return 'already_finalized';
+    }
+
+    return 'not_found';
+  }
+
+  async findExpired({
+    tx,
+    ...input
+  }: FindExpiredS3TtlInput & { tx?: DbSession } = {}): Promise<S3TtlExpiredBatchResult> {
+    const executor = this.readDb({ tx });
+    const parsed = FindExpiredS3TtlInputSchema.parse(input);
+    const serverTime = parsed.before ?? (await this.readUtcServerTime(executor));
+    const safeLimit = clampQueryLimit(parsed.limit, {
+      defaultLimit: 500,
+      maxLimit: 1000
+    });
+
+    const cursor = parsed.cursor;
+    const rawRows = await executor
+      .selectFrom(S3TtlTableName)
+      .selectAll()
+      .where('expired_time', '<=', serverTime)
+      .$if(cursor !== undefined, (qb) =>
+        cursor !== undefined
+          ? qb
+              .where('expired_time', '>=', cursor.expiredTime)
+              .where((eb) =>
+                eb.or([
+                  eb('expired_time', '>', cursor.expiredTime),
+                  eb.and([eb('expired_time', '=', cursor.expiredTime), eb('_id', '>', cursor.id)])
+                ])
+              )
+          : qb
+      )
+      .orderBy('expired_time', 'asc')
+      .orderBy('_id', 'asc')
+      .limit(safeLimit + 1)
+      .execute();
+
+    const hasMore = rawRows.length > safeLimit;
+    const pageRawRows = hasMore ? rawRows.slice(0, safeLimit) : rawRows;
+
+    let nextCursor: S3TtlExpiredBatchResult['nextCursor'];
+    if (hasMore && pageRawRows.length > 0) {
+      const tailRaw = pageRawRows[pageRawRows.length - 1];
+      if (tailRaw !== undefined) {
+        const parsedCursor = S3TtlExpiredCursorSchema.safeParse({
+          expiredTime: tailRaw.expired_time,
+          id: tailRaw._id
+        });
+        if (parsedCursor.success) {
+          nextCursor = parsedCursor.data;
+        }
+      }
+    }
+
+    return {
+      items: this.parseList(pageRawRows.map((row) => this.mapRow(row))),
+      serverTime,
+      ...(nextCursor !== undefined ? { nextCursor } : {})
+    };
+  }
+
+  async findPendingKeys({
+    tx,
+    ...input
+  }: FindPendingS3TtlKeysInput & { tx?: DbSession }): Promise<string[]> {
+    const executor = this.readDb({ tx });
+    const parsed = FindPendingS3TtlKeysInputSchema.parse(input);
+    const keys = dedupeNonEmptyStrings(parsed.keys);
+    if (keys.length === 0) {
+      return [];
+    }
+
+    const foundKeys: string[] = [];
+    for (const chunk of this.chunkBatch(keys)) {
+      const rows = await executor
+        .selectFrom(S3TtlTableName)
+        .select('minio_key')
+        .where('bucket_name', '=', parsed.bucketName)
+        .where('minio_key', 'in', chunk)
+        .execute();
+      for (const row of rows) {
+        if (row.minio_key !== null) {
+          foundKeys.push(row.minio_key);
+        }
+      }
+    }
+
+    return dedupeNonEmptyStrings(foundKeys);
+  }
+
+  async findKeysByPrefix({
+    tx,
+    ...input
+  }: FindS3TtlKeysByPrefixInput & { tx?: DbSession }): Promise<S3TtlKeysByPrefixPage> {
+    const executor = this.readDb({ tx });
+    const parsed = FindS3TtlKeysByPrefixInputSchema.parse(input);
+    const limit = parsed.limit ?? S3_TTL_BATCH_KEYS_CHUNK_SIZE;
+    const upperBound = `${parsed.prefix.slice(0, -1)}0`;
+    if (parsed.afterKey !== undefined && parsed.afterKey >= upperBound) {
+      return { keys: [] };
+    }
+
+    let query = executor
+      .selectFrom(S3TtlTableName)
+      .select('minio_key')
+      .where('bucket_name', '=', parsed.bucketName)
+      .where('minio_key', '<', upperBound);
+
+    if (parsed.afterKey !== undefined && parsed.afterKey >= parsed.prefix) {
+      query = query.where('minio_key', '>', parsed.afterKey);
+    } else {
+      query = query.where('minio_key', '>=', parsed.prefix);
+    }
+
+    const rawRows = await query
+      .orderBy('minio_key', 'asc')
+      .limit(limit + 1)
+      .execute();
+
+    const hasMore = rawRows.length > limit;
+    const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+    const nextAfterKey = hasMore
+      ? (pageRows[pageRows.length - 1]?.minio_key ?? undefined)
+      : undefined;
+
+    const pageKeys: string[] = [];
+    for (const row of pageRows) {
+      if (row.minio_key !== null) {
+        pageKeys.push(row.minio_key);
+      }
+    }
+
+    return {
+      keys: dedupeNonEmptyStrings(pageKeys),
+      ...(nextAfterKey !== undefined ? { nextAfterKey } : {})
+    };
+  }
+
+  async claimForDeletion({ id, tx }: S3TtlIdParams): Promise<boolean> {
+    const executor = this.db(tx);
+    const normalizedId = this.tryNormalizeId(id);
+    if (normalizedId === null) {
+      return false;
+    }
+
+    const res = await executor
+      .updateTable(S3TtlTableName)
+      .set({ deleting: 1 })
+      .where('_id', '=', normalizedId)
+      .where('multipart_upload_id', 'is', null)
+      .where('multipart_json', 'is', null)
+      .executeTakeFirst();
+
+    return Number(res.numUpdatedRows ?? 0n) === 1;
+  }
+
+  async deleteById({ id, tx }: S3TtlIdParams): Promise<number> {
+    const executor = this.db(tx);
+    const normalizedId = this.tryNormalizeId(id);
+    if (normalizedId === null) {
+      return 0;
+    }
+
+    const res = await executor
+      .deleteFrom(S3TtlTableName)
+      .where('_id', '=', normalizedId)
+      .executeTakeFirst();
+    return Number(res.numDeletedRows ?? 0n);
+  }
+
+  async deleteByKey({ tx, ...input }: S3TtlKeyInput & { tx?: DbSession }): Promise<number> {
+    const executor = this.db(tx);
+    const parsed = S3TtlKeyInputSchema.parse(input);
+
+    const deleteRes = await executor
+      .deleteFrom(S3TtlTableName)
+      .where('bucket_name', '=', parsed.bucketName)
+      .where('minio_key', '=', parsed.minioKey)
+      .where('multipart_upload_id', 'is', null)
+      .where('multipart_json', 'is', null)
+      .where('deleting', '=', 0)
+      .limit(1)
+      .executeTakeFirst();
+    const deletedCount = Number(deleteRes.numDeletedRows ?? 0n);
+
+    const claimed = await executor
+      .selectFrom(S3TtlTableName)
+      .select('_id')
+      .where('bucket_name', '=', parsed.bucketName)
+      .where('minio_key', '=', parsed.minioKey)
+      .where('multipart_upload_id', 'is', null)
+      .where('multipart_json', 'is', null)
+      .where('deleting', '=', 1)
+      .limit(1)
+      .executeTakeFirst();
+    if (claimed !== undefined) {
+      throw new S3TtlClaimedForDeletionError(parsed.bucketName, [parsed.minioKey]);
+    }
+
+    return deletedCount;
+  }
+
+  async deleteByKeys({
+    tx,
+    ...input
+  }: DeleteS3TtlByKeysInput & { tx?: DbSession }): Promise<number> {
+    const executor = this.db(tx);
+    const parsed = DeleteS3TtlByKeysInputSchema.parse(input);
+    const keys = dedupeNonEmptyStrings(parsed.minioKeys);
+    if (keys.length === 0) {
+      return 0;
+    }
+
+    let deletedCount = 0;
+    for (const chunk of this.chunkBatch(keys)) {
+      const res = await executor
+        .deleteFrom(S3TtlTableName)
+        .where('bucket_name', '=', parsed.bucketName)
+        .where('minio_key', 'in', chunk)
+        .where('multipart_upload_id', 'is', null)
+        .where('multipart_json', 'is', null)
+        .where('deleting', '=', 0)
+        .executeTakeFirst();
+      deletedCount += Number(res.numDeletedRows ?? 0n);
+    }
+
+    const claimedKeys: string[] = [];
+    for (const chunk of this.chunkBatch(keys)) {
+      const rows = await executor
+        .selectFrom(S3TtlTableName)
+        .select('minio_key')
+        .where('bucket_name', '=', parsed.bucketName)
+        .where('minio_key', 'in', chunk)
+        .where('multipart_upload_id', 'is', null)
+        .where('multipart_json', 'is', null)
+        .where('deleting', '=', 1)
+        .execute();
+      for (const row of rows) {
+        if (row.minio_key !== null) {
+          claimedKeys.push(row.minio_key);
+        }
+      }
+    }
+
+    if (claimedKeys.length > 0) {
+      throw new S3TtlClaimedForDeletionError(parsed.bucketName, dedupeNonEmptyStrings(claimedKeys));
+    }
+
+    return deletedCount;
+  }
+
+  async deleteMultipartUpload({
+    tx,
+    ...input
+  }: S3MultipartUploadKeyInput & { tx?: DbSession }): Promise<number> {
+    const executor = this.db(tx);
+    const parsed = S3MultipartUploadKeyInputSchema.parse(input);
+
+    const res = await executor
+      .deleteFrom(S3TtlTableName)
+      .where('bucket_name', '=', parsed.bucketName)
+      .where('minio_key', '=', parsed.minioKey)
+      .where('multipart_upload_id', '=', parsed.uploadId)
+      .limit(1)
+      .executeTakeFirst();
+    return Number(res.numDeletedRows ?? 0n);
+  }
+}
