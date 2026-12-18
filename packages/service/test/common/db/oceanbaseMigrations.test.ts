@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { coreOceanBaseDdlMigrations } from '@fastgpt/dal/db/oceanbase/migrations/registry';
 import { closeDbRuntime, configureDbRuntime } from '@fastgpt/dal/db/runtime';
 import { createMockOceanBaseKysely } from '@fastgpt/dal/testing';
 import { configureDalRuntime } from '../../../common/db/dalRuntime';
@@ -50,13 +51,19 @@ describe('@fastgpt/service/common/db/oceanbaseMigrations', () => {
       }
     });
 
+    const expectedMainMigrationIds = coreOceanBaseDdlMigrations
+      .filter((m) => m.datasource === 'main')
+      .map((m) => m.id);
+    expect(expectedMainMigrationIds).toEqual(
+      expect.arrayContaining(['20261208_0001_app_registrations', '20261215_1800_agent_skills'])
+    );
     expect(report).toEqual({
       scope: 'core',
       logMode: 'shared',
       datasources: [
         {
           datasource: 'main',
-          applied: ['20261208_0001_app_registrations'],
+          applied: expectedMainMigrationIds,
           reapplied: [],
           skippedApplied: [],
           skippedUnknownFutureIds: []
@@ -66,5 +73,8 @@ describe('@fastgpt/service/common/db/oceanbaseMigrations', () => {
     expect(acquiredKeys).toEqual(['ob-ddl-migration:core:main']);
     expect(executedSql.some((s) => s.includes('`_fg_migrations`'))).toBe(true);
     expect(executedSql.some((s) => s.includes('`app_registrations`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`agent_skills_versions`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`agent_skills`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`agent_skill_categories`'))).toBe(true);
   });
 });
