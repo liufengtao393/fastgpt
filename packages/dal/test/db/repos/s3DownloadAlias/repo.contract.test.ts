@@ -973,6 +973,101 @@ describe('S3DownloadAliasRepository dual-engine live contract (MongoDB + optiona
         }
       });
 
+      it('persists non-conflicting fresh items on non-transactional createMany DbUniqueConflictError (ordered: false parity)', async () => {
+        const serverNow = await getCurrentServerNow(ctx.dialect);
+        const expiredPurgeAt = new Date(serverNow.getTime() - 1_500);
+        const activePurgeAt = new Date(serverNow.getTime() + 60 * 60 * 1000);
+
+        const [seededActive, seededExpired] = await repo.createMany({
+          items: [
+            {
+              aliasId: 'partial-active-seed',
+              aliasKey: makeAliasKey('partialactive'),
+              bucketName: 'fastgpt-private',
+              objectKey: 'partial/active.txt',
+              lastIssuedAt: serverNow,
+              purgeAt: activePurgeAt
+            },
+            {
+              aliasId: 'partial-expired-seed',
+              aliasKey: makeAliasKey('partialexpired'),
+              bucketName: 'fastgpt-private',
+              objectKey: 'partial/expired.txt',
+              lastIssuedAt: serverNow,
+              purgeAt: expiredPurgeAt
+            }
+          ]
+        });
+
+        // 1. 非事务批包含 [新行前, 活跃冲突行, 新行后]：抛 DbUniqueConflictError，同时前后非冲突新行均已落库
+        await expect(
+          repo.createMany({
+            items: [
+              {
+                aliasId: 'partial-fresh-before',
+                aliasKey: makeAliasKey('partialfreshbefore'),
+                bucketName: 'fastgpt-private',
+                objectKey: 'partial/fresh-before.txt',
+                lastIssuedAt: serverNow,
+                purgeAt: activePurgeAt
+              },
+              {
+                aliasId: 'partial-dup-attempt',
+                aliasKey: seededActive!.aliasKey,
+                bucketName: 'fastgpt-private',
+                objectKey: 'partial/dup.txt',
+                lastIssuedAt: serverNow,
+                purgeAt: activePurgeAt
+              },
+              {
+                aliasId: 'partial-fresh-after',
+                aliasKey: makeAliasKey('partialfreshafter'),
+                bucketName: 'fastgpt-private',
+                objectKey: 'partial/fresh-after.txt',
+                lastIssuedAt: serverNow,
+                purgeAt: activePurgeAt
+              }
+            ]
+          })
+        ).rejects.toBeInstanceOf(DbUniqueConflictError);
+
+        const persistedFresh = await repo.findByAliasKeysWithServerTime({
+          aliasKeys: [makeAliasKey('partialfreshbefore'), makeAliasKey('partialfreshafter')]
+        });
+        expect(persistedFresh.items.map((item) => item.aliasId).sort()).toEqual([
+          'partial-fresh-after',
+          'partial-fresh-before'
+        ]);
+
+        // 2. 过期行抢占遇到 aliasId 冲突后，同批后续全新项仍可独立落库并最终抛 DbUniqueConflictError
+        await expect(
+          repo.createMany({
+            items: [
+              {
+                aliasId: 'partial-active-seed',
+                aliasKey: seededExpired!.aliasKey,
+                bucketName: 'fastgpt-private',
+                objectKey: 'partial/preempt-aliasid-dup.txt',
+                lastIssuedAt: serverNow,
+                purgeAt: activePurgeAt
+              },
+              {
+                aliasId: 'partial-fresh-after-preempt-err',
+                aliasKey: makeAliasKey('partialfreshpreempt'),
+                bucketName: 'fastgpt-private',
+                objectKey: 'partial/fresh-after-preempt.txt',
+                lastIssuedAt: serverNow,
+                purgeAt: activePurgeAt
+              }
+            ]
+          })
+        ).rejects.toBeInstanceOf(DbUniqueConflictError);
+
+        expect(
+          (await repo.findByAliasId({ aliasId: 'partial-fresh-after-preempt-err' }))?.aliasId
+        ).toBe('partial-fresh-after-preempt-err');
+      });
+
       it('supports monotonic $max lease touches, disableByAliasId, and bucket-isolated object deletions', async () => {
         const now = new Date();
         const t0 = new Date(now.getTime() + 30 * 60 * 1000);

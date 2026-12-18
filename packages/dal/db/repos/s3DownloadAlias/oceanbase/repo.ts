@@ -264,47 +264,80 @@ export class OceanBaseS3DownloadAliasRepository
       }
     }
 
-    // 2. 分片插入剩余未命中过期抢占的新记录。
-    if (pendingInsertIndices.length > 0 && (inTransaction || firstConflictError === undefined)) {
+    // 2. 分片插入剩余未命中过期抢占的新记录：事务内整批原子失败，非事务路径遇到块内唯一冲突时
+    // 退化为逐行插入（并重尝一次过期抢占），以 1:1 对齐 Mongo `insertMany({ ordered: false })` 的部分落库语义。
+    if (pendingInsertIndices.length > 0) {
+      const toInsertRow = (entry: PreparedCreateItem) => ({
+        _id: entry.id,
+        alias_id: entry.aliasId,
+        alias_key: entry.aliasKey,
+        bucket_name: entry.bucketName,
+        object_key: entry.objectKey,
+        filename: entry.filename ?? null,
+        response_content_type: entry.responseContentType ?? null,
+        create_time: entry.createTime,
+        update_time: entry.updateTime,
+        last_issued_at: entry.lastIssuedAt,
+        purge_at: entry.purgeAt,
+        disabled_at: entry.disabledAt ?? null
+      });
+
+      const toDomainCandidate = (entry: PreparedCreateItem) => ({
+        _id: entry.id,
+        aliasId: entry.aliasId,
+        aliasKey: entry.aliasKey,
+        bucketName: entry.bucketName,
+        objectKey: entry.objectKey,
+        filename: entry.filename,
+        responseContentType: entry.responseContentType,
+        createTime: entry.createTime,
+        updateTime: entry.updateTime,
+        lastIssuedAt: entry.lastIssuedAt,
+        purgeAt: entry.purgeAt,
+        disabledAt: entry.disabledAt
+      });
+
       for (const chunkIndices of this.chunkBatch(pendingInsertIndices)) {
-        const rowsToInsert = chunkIndices.map((index) => {
-          const entry = prepared[index]!;
-          return {
-            _id: entry.id,
-            alias_id: entry.aliasId,
-            alias_key: entry.aliasKey,
-            bucket_name: entry.bucketName,
-            object_key: entry.objectKey,
-            filename: entry.filename ?? null,
-            response_content_type: entry.responseContentType ?? null,
-            create_time: entry.createTime,
-            update_time: entry.updateTime,
-            last_issued_at: entry.lastIssuedAt,
-            purge_at: entry.purgeAt,
-            disabled_at: entry.disabledAt ?? null
-          };
-        });
+        const rowsToInsert = chunkIndices.map((index) => toInsertRow(prepared[index]!));
+        try {
+          await this.withUniqueConflict(() =>
+            executor.insertInto(S3DownloadAliasTableName).values(rowsToInsert).execute()
+          );
+          for (const index of chunkIndices) {
+            resultsByIndex[index] = toDomainCandidate(prepared[index]!);
+          }
+        } catch (error) {
+          if (inTransaction || !(error instanceof DbUniqueConflictError)) {
+            throw error;
+          }
 
-        await this.withUniqueConflict(() =>
-          executor.insertInto(S3DownloadAliasTableName).values(rowsToInsert).execute()
-        );
-
-        for (const index of chunkIndices) {
-          const entry = prepared[index]!;
-          resultsByIndex[index] = {
-            _id: entry.id,
-            aliasId: entry.aliasId,
-            aliasKey: entry.aliasKey,
-            bucketName: entry.bucketName,
-            objectKey: entry.objectKey,
-            filename: entry.filename,
-            responseContentType: entry.responseContentType,
-            createTime: entry.createTime,
-            updateTime: entry.updateTime,
-            lastIssuedAt: entry.lastIssuedAt,
-            purgeAt: entry.purgeAt,
-            disabledAt: entry.disabledAt
-          };
+          for (let k = 0; k < chunkIndices.length; k += 1) {
+            const index = chunkIndices[k]!;
+            const entry = prepared[index]!;
+            try {
+              await this.withUniqueConflict(() =>
+                executor.insertInto(S3DownloadAliasTableName).values([rowsToInsert[k]!]).execute()
+              );
+              resultsByIndex[index] = toDomainCandidate(entry);
+            } catch (itemError) {
+              if (!(itemError instanceof DbUniqueConflictError)) {
+                throw itemError;
+              }
+              const preempted = await this.preemptExpiredRow({ executor, entry }).catch(
+                (preemptError) => {
+                  if (preemptError instanceof DbUniqueConflictError) {
+                    return null;
+                  }
+                  throw preemptError;
+                }
+              );
+              if (preempted !== null) {
+                resultsByIndex[index] = this.mapRow(preempted);
+              } else {
+                firstConflictError ??= itemError;
+              }
+            }
+          }
         }
       }
     }
@@ -329,18 +362,16 @@ export class OceanBaseS3DownloadAliasRepository
     }
 
     const parsedItems = items.map((item) => TouchS3DownloadAliasLeaseSchema.parse(item));
-    for (const chunk of this.chunkBatch(parsedItems)) {
-      for (const item of chunk) {
-        await executor
-          .updateTable(S3DownloadAliasTableName)
-          .set({
-            update_time: item.lastIssuedAt,
-            last_issued_at: item.lastIssuedAt,
-            purge_at: sql<Date>`GREATEST(\`purge_at\`, ${item.purgeAt})`
-          })
-          .where('alias_id', '=', item.aliasId)
-          .executeTakeFirst();
-      }
+    for (const item of parsedItems) {
+      await executor
+        .updateTable(S3DownloadAliasTableName)
+        .set({
+          update_time: item.lastIssuedAt,
+          last_issued_at: item.lastIssuedAt,
+          purge_at: sql<Date>`GREATEST(\`purge_at\`, ${item.purgeAt})`
+        })
+        .where('alias_id', '=', item.aliasId)
+        .executeTakeFirst();
     }
   }
 

@@ -280,7 +280,7 @@ export class OceanBaseS3TtlRepository
     const executor = this.db(tx);
     const parsed = ExtendS3TtlExpirationInputSchema.parse(input);
 
-    // 仅更新同 key 的普通对象 TTL（排除带分片标记记录），单调取 GREATEST 延长到期时间。
+    // 仅更新同 key 的普通对象 TTL（排除带分片标记记录），按 _id 升序稳定命中首行并单调取 GREATEST 延长到期时间。
     const updateRes = await executor
       .updateTable(S3TtlTableName)
       .set({
@@ -290,6 +290,7 @@ export class OceanBaseS3TtlRepository
       .where('minio_key', '=', parsed.minioKey)
       .where('multipart_upload_id', 'is', null)
       .where('multipart_json', 'is', null)
+      .orderBy('_id', 'asc')
       .limit(1)
       .executeTakeFirst();
 
@@ -329,6 +330,7 @@ export class OceanBaseS3TtlRepository
       .where('minio_key', '=', parsed.minioKey)
       .where('multipart_upload_id', 'is', null)
       .where('multipart_json', 'is', null)
+      .orderBy('_id', 'asc')
       .limit(1)
       .executeTakeFirst();
 
@@ -340,9 +342,13 @@ export class OceanBaseS3TtlRepository
         .where('minio_key', '=', parsed.minioKey)
         .where('multipart_upload_id', 'is', null)
         .where('multipart_json', 'is', null)
+        .orderBy('_id', 'asc')
         .limit(1)
         .executeTakeFirst();
-      return this.parseRow(updated !== undefined ? this.mapRow(updated) : undefined);
+      // 若两次往返之间发生并发清理删除导致回查未命中，继续回落至补插路径保证最终存在目标过期 TTL。
+      if (updated !== undefined) {
+        return this.parseRow(this.mapRow(updated));
+      }
     }
 
     const id = createEntityId();
