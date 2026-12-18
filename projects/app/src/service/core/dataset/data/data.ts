@@ -5,6 +5,7 @@ import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollect
 import { DatasetErrEnum } from '@fastgpt/global/common/error/code/dataset';
 import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
 import { DatasetQaTrainingRepoToken } from '@fastgpt/dal/db/repos/datasetQaTraining/repo';
+import { DatasetSynonymRepoToken } from '@fastgpt/dal/db/repos/datasetSynonym/repo';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { UsageTaskRepoToken } from '@fastgpt/dal/db/repos/usageTask/repo';
 import { VectorTaskRepoToken } from '@fastgpt/dal/db/repos/vectorTask/repo';
@@ -264,7 +265,8 @@ export class DatasetDataOperation {
       DatasetDataRepoToken,
       VectorTaskRepoToken,
       ...(recordUsage ? [UsageTaskRepoToken] : []),
-      ...(hasCreateS3Ttl ? [S3TtlRepoToken] : [])
+      ...(hasCreateS3Ttl ? [S3TtlRepoToken] : []),
+      ...(synonymContext ? [DatasetSynonymRepoToken] : [])
     ];
 
     // 主数据保存的是带 dataId 的 indexes，因此需要先完成向量写入。
@@ -441,7 +443,8 @@ export class DatasetDataOperation {
       ...(!commit && isDocumentTraining ? [DatasetQaTrainingRepoToken] : []),
       VectorTaskRepoToken,
       ...(recordUsage ? [UsageTaskRepoToken] : []),
-      ...(hasUpdateS3Ttl ? [S3TtlRepoToken] : [])
+      ...(hasUpdateS3Ttl ? [S3TtlRepoToken] : []),
+      ...(synonymContext ? [DatasetSynonymRepoToken] : [])
     ];
     await this.commitDataWrite({
       commit,
@@ -636,7 +639,8 @@ export class DatasetDataOperation {
       repos: [
         DatasetDataRepoToken,
         VectorTaskRepoToken,
-        ...(recordUsage ? [UsageTaskRepoToken] : [])
+        ...(recordUsage ? [UsageTaskRepoToken] : []),
+        ...(synonymContext ? [DatasetSynonymRepoToken] : [])
       ],
       fn: async (tx) => {
         if (synonymContext && !(await synonymContext.isCurrent())) {
@@ -801,7 +805,8 @@ export class DatasetDataOperation {
       ...(isDocumentTraining ? [DatasetQaTrainingRepoToken] : []),
       VectorTaskRepoToken,
       ...(recordUsage ? [UsageTaskRepoToken] : []),
-      ...(hasSystemUpdateS3Ttl ? [S3TtlRepoToken] : [])
+      ...(hasSystemUpdateS3Ttl ? [S3TtlRepoToken] : []),
+      ...(synonymContext ? [DatasetSynonymRepoToken] : [])
     ];
     await runInTransaction(
       async (tx) => {

@@ -12,6 +12,7 @@ import {
 import * as dalContainer from '@fastgpt/dal/db/container';
 import { injectRepo } from '@fastgpt/dal/db/container';
 import { DbConfigurationError } from '@fastgpt/dal/db/errors';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
 import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
 import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
 import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
@@ -36,11 +37,12 @@ import {
 import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
 import { ApiHttpError } from '@fastgpt/service/common/http/apiError';
 import { getS3AvatarSource } from '@fastgpt/service/common/s3/sources/avatar';
+import * as appAuth from '@fastgpt/service/support/permission/app/auth';
 import * as vectorController from '@fastgpt/service/common/vectorDB/controller';
 import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
 import * as inlineImageEntity from '@fastgpt/service/core/dataset/data/inlineImages/entity';
 import { getFakeUsers } from '@test/datas/users';
-import { countAppDocs, findAppById } from '@test/utils/appFixture';
+import { countAppDocs, findAppById, insertAppDoc, updateOneAppDoc } from '@test/utils/appFixture';
 import { findDatasetDataDocById, insertDatasetDataDocs } from '@test/utils/datasetDataFixture';
 import { Call } from '@test/utils/request';
 import { insertResourcePermissionDoc } from '@test/utils/resourcePermissionFixture';
@@ -329,6 +331,102 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
         '/icon/logo.svg',
         expect.anything()
       );
+    } finally {
+      refreshAvatarSpy.mockRestore();
+      if (origAvatarSourceImpl) {
+        avatarSourceMock.mockImplementation(origAvatarSourceImpl);
+      }
+    }
+  });
+
+  it('app/update allows renaming with the same managed avatar and fails closed on concurrent avatar drift in hybrid mode', async () => {
+    const {
+      members: [owner]
+    } = await getFakeUsers(1);
+    const avatarA = `/api/system/img/avatar/${owner.teamId}/same-a.png`;
+    const avatarB = `/api/system/img/avatar/${owner.teamId}/drift-b.png`;
+    const app = await insertAppDoc({
+      teamId: owner.teamId,
+      tmbId: owner.tmbId,
+      type: AppTypeEnum.simple,
+      name: 'Managed Avatar App',
+      avatar: avatarA
+    });
+
+    const origRunInTransaction = dalTransaction.runInTransaction;
+    const txCalls: Array<{ repos: unknown[]; callbackRan: boolean }> = [];
+    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
+      const entry = {
+        repos: [...((options?.repos as unknown[]) ?? [])],
+        callbackRan: false
+      };
+      txCalls.push(entry);
+      return origRunInTransaction((tx) => {
+        entry.callbackRan = true;
+        return fn(tx);
+      }, options);
+    });
+
+    const baseAvatarSource = getS3AvatarSource();
+    const avatarSourceMock = vi.mocked(getS3AvatarSource);
+    const origAvatarSourceImpl = avatarSourceMock.getMockImplementation();
+    const refreshAvatarSpy = vi
+      .spyOn(baseAvatarSource, 'refreshAvatar')
+      .mockResolvedValue(undefined);
+    avatarSourceMock.mockImplementation(() => baseAvatarSource);
+
+    try {
+      await withHybridOceanBaseMongoRuntime(async () => {
+        // 1. 原样提交相同托管头像改名：不声明 S3TtlRepoToken、混合模式返回 200、不触发 S3 TTL。
+        const sameAvatarOk = await Call(appUpdateHandler, {
+          auth: owner,
+          query: { appId: String(app._id) },
+          body: { name: 'Managed Avatar Renamed', avatar: avatarA }
+        });
+        expect(sameAvatarOk.code).toBe(200);
+        // app/update 之后会同步触发未 await 的 updateParentFoldersUpdateTime（同样仅声明 AppRepoToken）。
+        const sameAvatarAppTxs = txCalls.filter((c) => c.repos.includes(AppRepoToken));
+        expect(sameAvatarAppTxs.length).toBeGreaterThanOrEqual(1);
+        expect(sameAvatarAppTxs[0]?.repos).toEqual([AppRepoToken]);
+        expect(sameAvatarAppTxs.every((c) => !c.repos.includes(S3TtlRepoToken))).toBe(true);
+        expect(txCalls.some((c) => c.repos.includes(S3TtlRepoToken))).toBe(false);
+        expect(refreshAvatarSpy).not.toHaveBeenCalled();
+        expect((await findAppById(app._id))?.name).toBe('Managed Avatar Renamed');
+        expect((await findAppById(app._id))?.avatar).toBe(avatarA);
+
+        // 2. 并发改头像：authApp 看到 avatarA，事务前 DB 变为 avatarB，提交 avatarA 触发回滚 + 补声明 fail-closed。
+        txCalls.length = 0;
+        const originalAuthApp = appAuth.authApp;
+        const authSpy = vi.spyOn(appAuth, 'authApp').mockImplementationOnce(async (params) => {
+          const authResult = await originalAuthApp(params);
+          await updateOneAppDoc({
+            filter: { _id: app._id },
+            update: { $set: { avatar: avatarB } }
+          });
+          return authResult;
+        });
+
+        try {
+          const driftFail = await Call(appUpdateHandler, {
+            auth: owner,
+            query: { appId: String(app._id) },
+            body: { name: 'Should Rollback', avatar: avatarA }
+          });
+          expect(driftFail.code).toBe(500);
+          expect(txCalls).toHaveLength(2);
+          expect(txCalls[0]).toMatchObject({ repos: [AppRepoToken], callbackRan: true });
+          expect(txCalls[1]).toMatchObject({
+            repos: [AppRepoToken, S3TtlRepoToken],
+            callbackRan: false
+          });
+          expect(refreshAvatarSpy).not.toHaveBeenCalled();
+          const persisted = await findAppById(app._id);
+          expect(persisted?.avatar).toBe(avatarB);
+          expect(persisted?.name).toBe('Managed Avatar Renamed');
+        } finally {
+          authSpy.mockRestore();
+        }
+      });
     } finally {
       refreshAvatarSpy.mockRestore();
       if (origAvatarSourceImpl) {

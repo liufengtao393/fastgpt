@@ -4,6 +4,8 @@ import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollect
 import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
 import type { DatasetDataTrainingWorkMode } from '@fastgpt/dal/db/repos/datasetData/repo.type';
 import { DatasetQaTrainingRepoToken } from '@fastgpt/dal/db/repos/datasetQaTraining/repo';
+import { DatasetSynonymRepoToken } from '@fastgpt/dal/db/repos/datasetSynonym/repo';
+import { DatasetSynonymMappingRepoToken } from '@fastgpt/dal/db/repos/datasetSynonymMapping/repo';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { UsageRepoToken } from '@fastgpt/dal/db/repos/usage/repo';
 import { UsageItemRepoToken } from '@fastgpt/dal/db/repos/usageItem/repo';
@@ -438,6 +440,24 @@ export const ensureDatasetCollectionTraining = async (
   }
 };
 
+/** 预声明普通索引训练追加事务依赖；未在事务外预读同义词快照时显式纳入双同义词仓储。 */
+export const resolveAppendDatasetIndexTrainingTxRepos = ({
+  hasWork,
+  hasS3Ttl,
+  includeSynonymRepos = false
+}: {
+  hasWork: boolean;
+  hasS3Ttl: boolean;
+  includeSynonymRepos?: boolean;
+}): DialectAwareRepoToken[] => [
+  DatasetCollectionRepoToken,
+  UsageRepoToken,
+  UsageItemRepoToken,
+  ...(hasWork ? [DatasetDataRepoToken] : []),
+  ...(hasS3Ttl ? [S3TtlRepoToken] : []),
+  ...(includeSynonymRepos ? [DatasetSynonymRepoToken, DatasetSynonymMappingRepoToken] : [])
+];
+
 /** 追加普通索引或增强，集合状态和待处理分块一起提交。 */
 export const appendDatasetIndexTraining = async (
   {
@@ -449,6 +469,7 @@ export const appendDatasetIndexTraining = async (
     vlmModel,
     vlmModelConfigured,
     supportImageEmbedding,
+    synonymVersion,
     ...admission
   }: DocumentTrainingAdmission & {
     data: PushDataChunkType[];
@@ -459,6 +480,8 @@ export const appendDatasetIndexTraining = async (
     vlmModel?: LLMModelDataType;
     vlmModelConfigured?: boolean;
     supportImageEmbedding?: boolean;
+    /** 事务外预读的同义词版本号；传入时事务回调内不再访问同义词仓储。 */
+    synonymVersion?: number;
   },
   tx?: DbSession
 ): Promise<DatasetTrainingAppendResultType> => {
@@ -472,8 +495,15 @@ export const appendDatasetIndexTraining = async (
   });
   const { teamId, tmbId, datasetId, collectionId } = admission;
 
-  const append = async (tx: DbSession): Promise<DatasetTrainingAppendResultType> => {
-    await ensureDatasetCollectionTraining({ ...admission, hasWork: dataToIndex.length > 0 }, tx);
+  const append = async (
+    activeTx: DbSession,
+    preloadedSynonymVersion: number | undefined,
+    synonymAlreadyResolved: boolean
+  ): Promise<DatasetTrainingAppendResultType> => {
+    await ensureDatasetCollectionTraining(
+      { ...admission, hasWork: dataToIndex.length > 0 },
+      activeTx
+    );
     if (dataToIndex.length === 0) return { insertLen: 0, dataIds: [] };
 
     await persistChunkImageReferences({
@@ -482,38 +512,45 @@ export const appendDatasetIndexTraining = async (
       collectionId: String(collectionId),
       data: dataToIndex,
       imageUploadKeys,
-      tx
+      tx: activeTx
     });
 
-    const synonymContext = serviceEnv.DATASET_SYNONYM_ENABLED
-      ? await getDatasetSynonymTransformContext({ teamId, datasetId })
-      : undefined;
+    const resolvedSynonymVersion = synonymAlreadyResolved
+      ? preloadedSynonymVersion
+      : serviceEnv.DATASET_SYNONYM_ENABLED
+        ? (await getDatasetSynonymTransformContext({ teamId, datasetId }))?.version
+        : undefined;
     const dataIds = await createPendingDatasetData(
       {
         scope: { teamId, tmbId, datasetId, collectionId },
         data: dataToIndex,
         indexStatus,
-        synonymVersion: synonymContext?.version,
+        synonymVersion: resolvedSynonymVersion,
         indexSize
       },
-      tx
+      activeTx
     );
     return { insertLen: dataIds.length, dataIds };
   };
 
-  if (tx) return append(tx);
+  // 外部事务调用方可能未预读同义词版本，保留事务内读取以维持兼容。
+  if (tx) return append(tx, synonymVersion, synonymVersion !== undefined);
 
+  // 自启事务前预读同义词快照，避免把同义词仓储读入混合方言事务回调。
+  const preloadedSynonymVersion =
+    dataToIndex.length > 0 && synonymVersion === undefined && serviceEnv.DATASET_SYNONYM_ENABLED
+      ? (await getDatasetSynonymTransformContext({ teamId, datasetId }))?.version
+      : synonymVersion;
   const hasS3Ttl =
     dataToIndex.length > 0 &&
     (getChunkImageReferences(dataToIndex).size > 0 || hasPendingDatasetDataS3Ttl(dataToIndex));
-  const repos: DialectAwareRepoToken[] = [
-    DatasetCollectionRepoToken,
-    UsageRepoToken,
-    UsageItemRepoToken,
-    ...(dataToIndex.length > 0 ? [DatasetDataRepoToken] : []),
-    ...(hasS3Ttl ? [S3TtlRepoToken] : [])
-  ];
-  return runInTransaction(append, { repos });
+  const repos = resolveAppendDatasetIndexTrainingTxRepos({
+    hasWork: dataToIndex.length > 0,
+    hasS3Ttl
+  });
+  return runInTransaction((activeTx) => append(activeTx, preloadedSynonymVersion, true), {
+    repos
+  });
 };
 
 /** 追加 QA 原文，数据 ID 由 Worker 生成问答分块时创建。 */

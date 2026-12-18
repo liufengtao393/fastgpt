@@ -25,6 +25,9 @@ import {
 } from '@fastgpt/global/openapi/core/app/common/api';
 import { moveApp } from '@/service/core/app/move';
 
+/** 鉴权快照与事务内真实旧头像不一致且需要访问 S3 TTL 时，干净回滚并由外层补声明重跑。 */
+class AvatarTtlDeclarationMismatchError extends Error {}
+
 /**
  * 更新应用接口
  * 1. 若包含 parentId，则复用 moveApp 服务完成鉴权、层级检查、权限继承与移动操作；
@@ -75,50 +78,67 @@ async function handler(req: ApiRequestProps<UpdateAppBodyType, UpdateAppQueryTyp
 
   // 持久化与 TTL 共用同一更新判断：avatar 为 null / 空串 / undefined 时均保留原头像，不修改引用也不触发回收。
   const nextAvatar = avatar || undefined;
-  const hasManagedAvatarTtl =
-    Boolean(nextAvatar) &&
-    Boolean(
-      S3AvatarSource.extractManagedKey(nextAvatar) || S3AvatarSource.extractManagedKey(app.avatar)
-    );
-  const repos: DialectAwareRepoToken[] = [
-    AppRepoToken,
-    ...(hasManagedAvatarTtl ? [S3TtlRepoToken] : [])
-  ];
+  let declareS3Ttl = S3AvatarSource.needsManagedAvatarRefresh(nextAvatar, app.avatar);
 
-  await runInTransaction(
-    async (tx) => {
-      const appRepo = injectRepo(AppRepoToken);
-      const previousApp = await appRepo.updateMetadataAndReturnPreviousAvatar({
-        id: appId,
-        data: {
-          ...(name && { name }),
-          ...(type && { type }),
-          ...(nextAvatar && { avatar: nextAvatar }),
-          ...(intro !== undefined && { intro }),
-          updateTime: new Date()
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const repos: DialectAwareRepoToken[] = [
+      AppRepoToken,
+      ...(declareS3Ttl ? [S3TtlRepoToken] : [])
+    ];
+
+    try {
+      await runInTransaction(
+        async (tx) => {
+          const appRepo = injectRepo(AppRepoToken);
+          const previousApp = await appRepo.updateMetadataAndReturnPreviousAvatar({
+            id: appId,
+            data: {
+              ...(name && { name }),
+              ...(type && { type }),
+              ...(nextAvatar && { avatar: nextAvatar }),
+              ...(intro !== undefined && { intro }),
+              updateTime: new Date()
+            },
+            tx
+          });
+
+          if (!previousApp) {
+            return Promise.reject(AppErrEnum.unExist);
+          }
+
+          // 并发保存可能在鉴权后替换成托管头像；未预声明 S3TtlRepoToken 时先回滚，再由外层补声明重试。
+          const needsAvatarRefresh = S3AvatarSource.needsManagedAvatarRefresh(
+            nextAvatar,
+            previousApp.previousAvatar
+          );
+          if (!declareS3Ttl && needsAvatarRefresh) {
+            throw new AvatarTtlDeclarationMismatchError();
+          }
+
+          if (app.type === AppTypeEnum.mcpToolSet && nextAvatar) {
+            await appRepo.updateAvatarByParent({
+              teamId: String(app.teamId),
+              parentId: appId,
+              avatar: nextAvatar,
+              tx
+            });
+          }
+
+          if (needsAvatarRefresh) {
+            await getS3AvatarSource().refreshAvatar(nextAvatar, previousApp.previousAvatar, tx);
+          }
         },
-        tx
-      });
-
-      if (!previousApp) {
-        return Promise.reject(AppErrEnum.unExist);
+        { repos }
+      );
+      break;
+    } catch (error) {
+      if (error instanceof AvatarTtlDeclarationMismatchError && attempt === 0) {
+        declareS3Ttl = true;
+        continue;
       }
-
-      if (app.type === AppTypeEnum.mcpToolSet && nextAvatar) {
-        await appRepo.updateAvatarByParent({
-          teamId: String(app.teamId),
-          parentId: appId,
-          avatar: nextAvatar,
-          tx
-        });
-      }
-
-      if (nextAvatar) {
-        await getS3AvatarSource().refreshAvatar(nextAvatar, previousApp.previousAvatar, tx);
-      }
-    },
-    { repos }
-  );
+      throw error;
+    }
+  }
 
   updateParentFoldersUpdateTime({
     parentId: app.parentId

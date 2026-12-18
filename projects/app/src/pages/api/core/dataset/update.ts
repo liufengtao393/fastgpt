@@ -370,12 +370,7 @@ async function handler(req: ApiRequestProps<UpdateDatasetBody>) {
     dataset.collectionPermissionEnabled !== true &&
     (apiDatasetServer?.permissionSync === true ||
       dataset.apiDatasetServer?.permissionSync === true);
-  const hasManagedAvatarChange =
-    Boolean(avatar) &&
-    avatar !== dataset.avatar &&
-    Boolean(
-      S3AvatarSource.extractManagedKey(avatar) || S3AvatarSource.extractManagedKey(dataset.avatar)
-    );
+  const hasManagedAvatarChange = S3AvatarSource.needsManagedAvatarRefresh(avatar, dataset.avatar);
   const repos: DialectAwareRepoToken[] = [
     DatasetRepoToken,
     ...(syncAll !== undefined || mayEnableCollectionPermission ? [DatasetCollectionRepoToken] : []),

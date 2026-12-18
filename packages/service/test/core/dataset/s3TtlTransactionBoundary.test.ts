@@ -5,6 +5,8 @@ import { coreOceanBaseDdls } from '@fastgpt/dal/db/repos/registry';
 import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
 import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
 import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
+import { DatasetSynonymRepoToken } from '@fastgpt/dal/db/repos/datasetSynonym/repo';
+import { DatasetSynonymMappingRepoToken } from '@fastgpt/dal/db/repos/datasetSynonymMapping/repo';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
 import * as dalTransaction from '@fastgpt/dal/db/transaction';
@@ -22,7 +24,8 @@ import {
   ChunkTriggerConfigTypeEnum,
   DataChunkSplitModeEnum,
   DatasetCollectionDataProcessModeEnum,
-  DatasetCollectionTypeEnum
+  DatasetCollectionTypeEnum,
+  TrainingModeEnum
 } from '@fastgpt/global/core/dataset/constants';
 import { DatasetDataIndexStageEnum } from '@fastgpt/global/core/dataset/data/constants';
 import { FlowNodeTypeEnum } from '@fastgpt/global/core/workflow/node/constant';
@@ -36,10 +39,17 @@ import {
   cleanupDeletedCollections,
   createCollectionAndInsertData,
   createCollections,
-  markCollectionsForDeletion
+  markCollectionsForDeletion,
+  resolveCreateCollectionAndInsertTxRepos
 } from '@fastgpt/service/core/dataset/collection/controller';
 import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
-import { createPendingDatasetData } from '@fastgpt/service/core/dataset/training/orchestration';
+import * as synonymService from '@fastgpt/service/core/dataset/synonym/service';
+import {
+  appendDatasetIndexTraining,
+  createPendingDatasetData,
+  resolveAppendDatasetIndexTrainingTxRepos
+} from '@fastgpt/service/core/dataset/training/orchestration';
+import { serviceEnv } from '@fastgpt/service/env';
 import { getFakeUsers } from '@test/datas/users';
 import { getModelTestDefaults } from '@test/modelCache';
 import { insertAppDoc } from '@test/utils/appFixture';
@@ -664,5 +674,132 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
         keys: [chatFileKey]
       })
     ).resolves.toEqual([]);
+  });
+
+  it('preloads synonym version outside self-started transactions and exposes synonym repos when requested', async () => {
+    expect(
+      resolveAppendDatasetIndexTrainingTxRepos({ hasWork: true, hasS3Ttl: false })
+    ).not.toContain(DatasetSynonymRepoToken);
+    expect(
+      resolveAppendDatasetIndexTrainingTxRepos({
+        hasWork: true,
+        hasS3Ttl: false,
+        includeSynonymRepos: true
+      })
+    ).toEqual(expect.arrayContaining([DatasetSynonymRepoToken, DatasetSynonymMappingRepoToken]));
+
+    const { teamId, tmbId, datasetId, dataset } = await createTestDataset();
+    expect(
+      resolveCreateCollectionAndInsertTxRepos({
+        datasetId,
+        trainingMode: TrainingModeEnum.chunk,
+        includeSynonymRepos: true
+      })
+    ).toEqual(expect.arrayContaining([DatasetSynonymRepoToken, DatasetSynonymMappingRepoToken]));
+    expect(
+      resolveCreateCollectionAndInsertTxRepos({
+        datasetId,
+        trainingMode: TrainingModeEnum.chunk
+      })
+    ).not.toContain(DatasetSynonymRepoToken);
+
+    const [collection] = await createCollections({
+      collections: [
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          name: 'synonym-preload-target',
+          type: DatasetCollectionTypeEnum.virtual
+        }
+      ]
+    });
+    const defaults = getModelTestDefaults();
+    const prevEnabled = serviceEnv.DATASET_SYNONYM_ENABLED;
+    const events: string[] = [];
+    const origRunInTransaction = dalTransaction.runInTransaction;
+    const txRepos: unknown[][] = [];
+    const synonymSpy = vi
+      .spyOn(synonymService, 'getDatasetSynonymTransformContext')
+      .mockImplementation(async () => {
+        events.push('synonym-read');
+        return {
+          version: 7,
+          transformText: (text: string) => text,
+          isCurrent: async () => true
+        };
+      });
+    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
+      events.push('tx-start');
+      txRepos.push([...((options?.repos as unknown[]) ?? [])]);
+      return origRunInTransaction(async (tx) => {
+        events.push('tx-body-start');
+        const res = await fn(tx);
+        events.push('tx-body-end');
+        return res;
+      }, options);
+    });
+
+    Object.assign(serviceEnv, { DATASET_SYNONYM_ENABLED: true });
+    try {
+      const appendRes = await appendDatasetIndexTraining({
+        teamId,
+        tmbId,
+        datasetId,
+        collectionId: String(collection._id),
+        vectorModelId: defaults.embedding!.modelId,
+        agentModelId: defaults.llm!.modelId,
+        data: [{ q: 'synonym chunk' }]
+      });
+      expect(appendRes.insertLen).toBe(1);
+      expect(synonymSpy).toHaveBeenCalledTimes(1);
+      expect(events).toEqual(['synonym-read', 'tx-start', 'tx-body-start', 'tx-body-end']);
+      expect(txRepos[0]).not.toContain(DatasetSynonymRepoToken);
+      expect(txRepos[0]).not.toContain(DatasetSynonymMappingRepoToken);
+      const savedAppendDoc = await connectionMongo.connection
+        .collection('dataset_datas')
+        .findOne({ _id: new Types.ObjectId(appendRes.dataIds[0]) });
+      expect(savedAppendDoc?.synonymVersion).toBe(7);
+
+      events.length = 0;
+      txRepos.length = 0;
+      synonymSpy.mockClear();
+
+      const createRes = await createCollectionAndInsertData({
+        dataset,
+        rawText: 'plain text with synonym preload',
+        createCollectionParams: {
+          teamId,
+          tmbId,
+          datasetId,
+          type: DatasetCollectionTypeEnum.virtual,
+          name: 'synonym-preload-collection',
+          trainingType: DatasetCollectionDataProcessModeEnum.chunk,
+          chunkTriggerType: ChunkTriggerConfigTypeEnum.minSize,
+          chunkTriggerMinSize: 1000,
+          chunkSettingMode: ChunkSettingModeEnum.auto,
+          chunkSplitMode: DataChunkSplitModeEnum.paragraph,
+          chunkSize: 1024,
+          indexSize: 512,
+          customPdfParse: false
+        }
+      });
+      expect(createRes.results.insertLen).toBe(1);
+      expect(synonymSpy).toHaveBeenCalledTimes(1);
+      expect(events.slice(-4)).toEqual([
+        'synonym-read',
+        'tx-start',
+        'tx-body-start',
+        'tx-body-end'
+      ]);
+      expect(txRepos.at(-1)).not.toContain(DatasetSynonymRepoToken);
+      expect(txRepos.at(-1)).not.toContain(DatasetSynonymMappingRepoToken);
+      const savedCreatedDoc = await connectionMongo.connection
+        .collection('dataset_datas')
+        .findOne({ collectionId: new Types.ObjectId(createRes.collectionId) });
+      expect(savedCreatedDoc?.synonymVersion).toBe(7);
+    } finally {
+      Object.assign(serviceEnv, { DATASET_SYNONYM_ENABLED: prevEnabled });
+    }
   });
 });

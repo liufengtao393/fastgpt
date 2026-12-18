@@ -83,8 +83,11 @@ import {
 import {
   appendDatasetIndexTraining,
   appendDatasetQaTraining,
-  ensureDatasetCollectionTraining
+  ensureDatasetCollectionTraining,
+  resolveAppendDatasetIndexTrainingTxRepos
 } from '../training/orchestration';
+import { serviceEnv } from '../../../env';
+import { getDatasetSynonymTransformContext } from '../synonym/service';
 import { getDeletableParseRawTextS3Key } from '../training/mongo/progress';
 import { enqueueDatasetTrainingBatch } from '../training/runtime';
 import { getDatasetImageIndexCapability } from '../utils';
@@ -139,21 +142,29 @@ export const resolveCreateCollectionAndInsertTxRepos = ({
   fileId,
   tags,
   hasDataS3Ttl = false,
-  trainingMode
+  trainingMode,
+  includeSynonymRepos = false
 }: {
   datasetId: string;
   fileId?: string;
   tags?: CreateOneCollectionParams['tags'];
   hasDataS3Ttl?: boolean;
   trainingMode?: TrainingModeEnum;
+  /** 外部事务调用方未预传 synonymVersion 时，透传给索引训练事务列表补齐双同义词仓储。 */
+  includeSynonymRepos?: boolean;
 }): DialectAwareRepoToken[] => {
-  const dataRepos: DialectAwareRepoToken[] =
-    trainingMode === TrainingModeEnum.qa ? [DatasetQaTrainingRepoToken] : [DatasetDataRepoToken];
+  const trainingRepos: DialectAwareRepoToken[] = trainingMode
+    ? trainingMode === TrainingModeEnum.qa
+      ? [UsageRepoToken, UsageItemRepoToken, DatasetQaTrainingRepoToken]
+      : resolveAppendDatasetIndexTrainingTxRepos({
+          hasWork: true,
+          hasS3Ttl: false,
+          includeSynonymRepos
+        })
+    : [UsageRepoToken, UsageItemRepoToken];
   return dedupeTxRepos([
     ...resolveCreateCollectionsTxRepos([{ datasetId, fileId, tags }]),
-    UsageRepoToken,
-    UsageItemRepoToken,
-    ...(trainingMode ? dataRepos : []),
+    ...trainingRepos,
     ...(hasDataS3Ttl ? [S3TtlRepoToken] : [])
   ]);
 };
@@ -847,6 +858,17 @@ export const createCollectionAndInsertData = async ({
     modelAuthContext
   });
 
+  // 自启事务前预读同义词版本，避免在事务回调内读取同义词仓储。
+  const preloadedSynonymVersion =
+    !tx &&
+    !needsParse &&
+    trainingMode !== TrainingModeEnum.qa &&
+    formattedData.length > 0 &&
+    serviceEnv.DATASET_SYNONYM_ENABLED
+      ? (await getDatasetSynonymTransformContext({ teamId, datasetId: String(dataset._id) }))
+          ?.version
+      : undefined;
+
   const create = async (activeTx: DbSession) => {
     const collection = await createOneCollection({
       ...formatCreateCollectionParams,
@@ -889,7 +911,10 @@ export const createCollectionAndInsertData = async ({
           indexStatus,
           agentModel: agentModelData,
           vlmModel: vlmModelData,
-          supportImageEmbedding: isImageEmbeddingModel(embeddingModelData)
+          supportImageEmbedding: isImageEmbeddingModel(embeddingModelData),
+          ...(preloadedSynonymVersion !== undefined
+            ? { synonymVersion: preloadedSynonymVersion }
+            : {})
         },
         activeTx
       );

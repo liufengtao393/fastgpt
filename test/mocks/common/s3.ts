@@ -269,9 +269,17 @@ vi.mock('@fastgpt/service/common/s3/sources/avatar', () => {
     const key = avatar.slice(prefix.length);
     return key.startsWith('avatar/') ? key : null;
   };
+  const needsManagedAvatarRefresh = (newAvatar?: string | null, oldAvatar?: string) => {
+    if (newAvatar === undefined || newAvatar === '' || newAvatar === oldAvatar) return false;
+    return Boolean(
+      (newAvatar !== null && extractManagedKey(newAvatar)) ||
+      (oldAvatar && extractManagedKey(oldAvatar))
+    );
+  };
   return {
     S3AvatarSource: {
-      extractManagedKey
+      extractManagedKey,
+      needsManagedAvatarRefresh
     },
     getS3AvatarSource: vi.fn(() => ({
       prefix,
