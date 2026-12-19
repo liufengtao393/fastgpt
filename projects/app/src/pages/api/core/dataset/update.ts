@@ -48,6 +48,9 @@ import {
   parseApiInput
 } from '@fastgpt/service/common/zod/requestParseError';
 
+/** 事务外预读快照未需开启集合权限，但锁后最新状态需要物化集合权限时，回滚后补声明重试。 */
+class DatasetUpdateTxReposMismatchError extends Error {}
+
 /**
  * 更新知识库接口
  * 1. 若包含 parentId，则复用 moveDataset 服务完成鉴权、层级检查、权限继承与移动操作；
@@ -232,6 +235,12 @@ async function handler(req: ApiRequestProps<UpdateDatasetBody>) {
 
   const datasetRepo = injectRepo(DatasetRepoToken);
   const hasManagedAvatarChange = S3AvatarSource.needsManagedAvatarRefresh(avatar, dataset.avatar);
+  const mayEnableCollectionPermission =
+    dataset.type !== DatasetTypeEnum.folder &&
+    dataset.collectionPermissionEnabled !== true &&
+    (apiDatasetServer?.permissionSync === true ||
+      dataset.apiDatasetServer?.permissionSync === true);
+  let declareCollectionPermission = mayEnableCollectionPermission;
   const onUpdate = async (tx: DbSession) => {
     // 资源范围以 dataset 归属为准：root 可以跨团队，用 header 的 teamId 锁不到目标库。
     const datasetTeamId = String(dataset.teamId);
@@ -272,6 +281,9 @@ async function handler(req: ApiRequestProps<UpdateDatasetBody>) {
 
     // 开启开关与全库物化必须同一事务提交，否则读路径会看到「已开启但未物化」的整库不可见状态。
     // 按设计顺序先开 collection 权限，再写 apiDatasetServer。
+    if (!declareCollectionPermission && needsEnableCollectionPermission) {
+      throw new DatasetUpdateTxReposMismatchError();
+    }
     if (needsEnableCollectionPermission) {
       await enableDatasetCollectionPermissions({
         teamId: datasetTeamId,
@@ -368,19 +380,24 @@ async function handler(req: ApiRequestProps<UpdateDatasetBody>) {
     }
   };
 
-  const mayEnableCollectionPermission =
-    dataset.type !== DatasetTypeEnum.folder &&
-    dataset.collectionPermissionEnabled !== true &&
-    (apiDatasetServer?.permissionSync === true ||
-      dataset.apiDatasetServer?.permissionSync === true);
-  const repos: DialectAwareRepoToken[] = [
-    DatasetRepoToken,
-    ...(syncAll !== undefined || mayEnableCollectionPermission ? [DatasetCollectionRepoToken] : []),
-    ...(mayEnableCollectionPermission ? [ResourcePermissionRepoToken] : []),
-    ...(hasManagedAvatarChange ? [S3TtlRepoToken] : [])
-  ];
-
-  await runInTransaction((tx) => onUpdate(tx), { repos, timeoutScope: 'commit' });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const repos: DialectAwareRepoToken[] = [
+      DatasetRepoToken,
+      ...(syncAll !== undefined || declareCollectionPermission ? [DatasetCollectionRepoToken] : []),
+      ...(declareCollectionPermission ? [ResourcePermissionRepoToken] : []),
+      ...(hasManagedAvatarChange ? [S3TtlRepoToken] : [])
+    ];
+    try {
+      await runInTransaction((tx) => onUpdate(tx), { repos, timeoutScope: 'commit' });
+      break;
+    } catch (error) {
+      if (error instanceof DatasetUpdateTxReposMismatchError && attempt === 0) {
+        declareCollectionPermission = true;
+        continue;
+      }
+      throw error;
+    }
+  }
 
   if (typeof autoSync === 'boolean') await refreshDatasetSyncSchedule(String(id));
 

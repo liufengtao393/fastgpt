@@ -10,6 +10,7 @@ import {
 } from 'kysely';
 import type z from 'zod';
 import { isValidEntityId, normalizeEntityId } from '@fastgpt/global/common/string/entityId';
+import { isPlainRecord } from '@fastgpt/global/common/system/utils';
 import { RepositoryBase } from '../base';
 import {
   DbConfigurationError,
@@ -17,6 +18,7 @@ import {
   isDbUniqueConflictError,
   withUniqueConflict as wrapUniqueConflict
 } from '../errors';
+import { PersistedDateSchema } from '../parse';
 import { getConfiguredDbRuntime, getDbRuntime, type DbRuntime } from '../runtime';
 import { runInTransaction, unwrapNativeDbSession } from '../transaction';
 import type { DbDatasource, DbSession } from '../types';
@@ -228,6 +230,16 @@ export const parseOceanBaseJsonColumn = (raw: unknown): unknown => {
     }
   }
   return raw;
+};
+
+/** 从当前 OceanBase 执行器（直连或事务连接）读取服务端 `UTC_TIMESTAMP(3)` 权威时间。 */
+export const readOceanBaseUtcServerTime = async <TDatabase>(
+  executor: Kysely<TDatabase>
+): Promise<Date> => {
+  const row = await executor
+    .selectNoFrom(() => sql<Date>`UTC_TIMESTAMP(3)`.as('db_now'))
+    .executeTakeFirstOrThrow();
+  return PersistedDateSchema.parse(isPlainRecord(row) ? row.db_now : row);
 };
 
 /** 解析当前上下文对应的 OceanBase Kysely 执行器（携带 `tx` 时优先走事务连接并忽略只读副本）。 */

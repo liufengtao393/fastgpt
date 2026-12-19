@@ -522,13 +522,14 @@ export const appendDatasetIndexTraining = async (
     return { insertLen: dataIds.length, dataIds };
   };
 
-  if (tx) return append(tx, synonymVersion);
-
-  // 自启事务前预读同义词快照，避免把同义词仓储读入混合方言事务回调。
+  // 自启事务与外传 tx 路径均先预读同义词快照，避免把同义词仓储读入混合方言事务回调。
   const resolvedSynonymVersion =
     dataToIndex.length > 0 && synonymVersion === undefined && serviceEnv.DATASET_SYNONYM_ENABLED
       ? (await getDatasetSynonymTransformContext({ teamId, datasetId }))?.version
       : synonymVersion;
+
+  if (tx) return append(tx, resolvedSynonymVersion);
+
   const hasS3Ttl =
     dataToIndex.length > 0 &&
     (getChunkImageReferences(dataToIndex).size > 0 || hasPendingDatasetDataS3Ttl(dataToIndex));

@@ -1,8 +1,7 @@
 import type { Selectable } from 'kysely';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { isPlainRecord } from '@fastgpt/global/common/system/utils';
-import { OceanBaseRepositoryBase } from '../../../oceanbase/base';
-import { parseOceanBaseJsonColumn } from '../../../oceanbase/helpers';
+import { OceanBaseRepositoryBase, parseOceanBaseJsonColumn } from '../../../oceanbase/base';
 import {
   clampQueryLimit,
   clampQueryOffset,

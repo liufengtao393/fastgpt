@@ -601,27 +601,50 @@ export const syncCollection = async (
       return (await applyMatchedLandedContent(currentSnapshot)).result;
     }
 
-    const hasRevertParseS3Ttl = Boolean(
-      getDeletableParseRawTextS3Key({
-        key: currentSnapshot.training.parse.rawTextS3Key,
-        fileId: currentSnapshot.fileId,
-        datasetId
-      })
-    );
-    const revertRepos: DialectAwareRepoToken[] = [
-      DatasetCollectionRepoToken,
-      DatasetDataRepoToken,
-      DatasetQaTrainingRepoToken,
-      ...(hasRevertParseS3Ttl ? [S3TtlRepoToken] : [])
-    ];
-    const revertOutcome = await runInTransaction(
-      async (tx) => {
-        const latest = await readSyncTarget(tx);
-        if (!hasMatchedContent(latest)) return null;
-        return applyMatchedLandedContent(latest, tx);
-      },
-      { repos: revertRepos, timeoutScope: 'commit' }
-    );
+    /** 预读快照未需回收临时原文但事务内并发变成需回收时，回滚后补声明 S3TtlRepoToken 重跑。 */
+    class SyncRevertS3TtlDeclarationMismatchError extends Error {}
+    const needsRevertParseS3Ttl = (doc: DatasetCollectionDTO) =>
+      Boolean(
+        doc.training?.parse &&
+        !doc.training.parse.parseRunId &&
+        getDeletableParseRawTextS3Key({
+          key: doc.training.parse.rawTextS3Key,
+          fileId: doc.fileId,
+          datasetId
+        })
+      );
+    let declareRevertS3Ttl = needsRevertParseS3Ttl(currentSnapshot);
+    let revertOutcome: { result: DatasetCollectionSyncResultEnum; needsWakeup: boolean } | null =
+      null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const revertRepos: DialectAwareRepoToken[] = [
+        DatasetCollectionRepoToken,
+        DatasetDataRepoToken,
+        DatasetQaTrainingRepoToken,
+        ...(declareRevertS3Ttl ? [S3TtlRepoToken] : [])
+      ];
+      try {
+        revertOutcome = await runInTransaction(
+          async (tx) => {
+            const latest = await readSyncTarget(tx);
+            if (!hasMatchedContent(latest)) return null;
+            // 事务内最新状态若会执行 scheduleParseRawTextDeletion 且未声明 S3TtlRepoToken，先回滚再补声明重跑。
+            if (!declareRevertS3Ttl && needsRevertParseS3Ttl(latest)) {
+              throw new SyncRevertS3TtlDeclarationMismatchError();
+            }
+            return applyMatchedLandedContent(latest, tx);
+          },
+          { repos: revertRepos, timeoutScope: 'commit' }
+        );
+        break;
+      } catch (error) {
+        if (error instanceof SyncRevertS3TtlDeclarationMismatchError && attempt === 0) {
+          declareRevertS3Ttl = true;
+          continue;
+        }
+        throw error;
+      }
+    }
     if (revertOutcome) {
       if (revertOutcome.needsWakeup) {
         await enqueueDatasetTrainingBatch({ teamId, collectionIds: [collectionId] });

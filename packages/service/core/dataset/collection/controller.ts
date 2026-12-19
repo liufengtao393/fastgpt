@@ -854,9 +854,8 @@ export const createCollectionAndInsertData = async ({
     modelAuthContext
   });
 
-  // 自启事务前预读同义词版本，避免在事务回调内读取同义词仓储。
+  // 自启事务与外传 tx 路径均在进入事务前预读同义词版本，避免在事务回调内读取同义词仓储。
   const preloadedSynonymVersion =
-    !tx &&
     !needsParse &&
     trainingMode !== TrainingModeEnum.qa &&
     formattedData.length > 0 &&

@@ -17,6 +17,7 @@ import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
 import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
 import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
 import { coreOceanBaseDdls } from '@fastgpt/dal/db/repos/registry';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
 import * as dalTransaction from '@fastgpt/dal/db/transaction';
@@ -41,6 +42,7 @@ import * as appAuth from '@fastgpt/service/support/permission/app/auth';
 import * as vectorController from '@fastgpt/service/common/vectorDB/controller';
 import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
 import * as inlineImageEntity from '@fastgpt/service/core/dataset/data/inlineImages/entity';
+import * as collectionPermissionEnable from '@fastgpt/service/support/permission/collection/enable';
 import { getFakeUsers } from '@test/datas/users';
 import { countAppDocs, findAppById, insertAppDoc, updateOneAppDoc } from '@test/utils/appFixture';
 import { findDatasetDataDocById, insertDatasetDataDocs } from '@test/utils/datasetDataFixture';
@@ -956,5 +958,265 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
         item.text.includes(chunkImageKey)
       )
     ).toBe(true);
+  });
+
+  it('retries retryDocumentTrainingWork and cancelDocumentTrainingTask with S3TtlRepoToken on concurrent image changes', async () => {
+    const {
+      members: [owner]
+    } = await getFakeUsers(1);
+    const teamId = String(owner.teamId);
+    const tmbId = String(owner.tmbId);
+    const dataset = await injectRepo(DatasetRepoToken).create({
+      data: { teamId, tmbId, name: 'training-toctou-dataset' }
+    });
+    const datasetId = String(dataset._id);
+    const chunkImagePrefixId = createEntityId();
+    const chunkImageKey = `dataset/${datasetId}/chunk-images/${chunkImagePrefixId}/file/${'d'.repeat(32)}.png`;
+    const datasetImageKey = `dataset/${datasetId}/cancel-concurrent-img.png`;
+
+    const [collection] = await injectRepo(DatasetCollectionRepoToken).createMany({
+      items: [
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          name: 'training-toctou-col',
+          nameSortKey: buildDatasetCollectionNameSortKey('training-toctou-col'),
+          type: DatasetCollectionTypeEnum.virtual,
+          chunkImagePrefixId,
+          training: {
+            status: 'active',
+            usageId: createEntityId(),
+            revision: 1
+          }
+        }
+      ]
+    });
+    const collectionId = String(collection._id);
+
+    const [retryItem, cancelItem] = await insertDatasetDataDocs([
+      {
+        teamId,
+        tmbId,
+        datasetId,
+        collectionId,
+        q: 'plain before retry',
+        a: '',
+        chunkIndex: 0,
+        indexes: [],
+        indexStatus: DatasetDataIndexStageEnum.index,
+        indexError: true,
+        indexErrorMsg: 'boom'
+      },
+      {
+        teamId,
+        tmbId,
+        datasetId,
+        collectionId,
+        q: 'rebuild item without image',
+        a: '',
+        chunkIndex: 1,
+        indexes: [],
+        indexStatus: 'rebuildIndexFailed',
+        indexError: true,
+        indexErrorMsg: 'boom'
+      }
+    ]);
+
+    const origRunInTransaction = dalTransaction.runInTransaction;
+    const txCalls: Array<{ repos: unknown[]; callbackRan: boolean }> = [];
+    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
+      const entry = {
+        repos: [...((options?.repos as unknown[]) ?? [])],
+        callbackRan: false
+      };
+      txCalls.push(entry);
+      return origRunInTransaction((tx) => {
+        entry.callbackRan = true;
+        return fn(tx);
+      }, options);
+    });
+
+    const origInjectRepo = dalContainer.injectRepo;
+    const persistSpy = vi.spyOn(inlineImageEntity, 'persistChunkImageReferences');
+    const cancelTrainingTaskSpy = vi.fn();
+    let injectedRetryImage = false;
+    let injectedCancelImage = false;
+
+    const injectSpy = vi.spyOn(dalContainer, 'injectRepo').mockImplementation(((token: unknown) => {
+      if (token === DatasetCollectionRepoToken) {
+        const repo = origInjectRepo(DatasetCollectionRepoToken);
+        return new Proxy(repo, {
+          get(target, prop, receiver) {
+            if (prop === 'cancelTrainingTask') {
+              return (...args: Parameters<typeof target.cancelTrainingTask>) => {
+                cancelTrainingTaskSpy(...args);
+                return target.cancelTrainingTask(...args);
+              };
+            }
+            return Reflect.get(target, prop, receiver);
+          }
+        });
+      }
+      if (token === DatasetDataRepoToken) {
+        const repo = origInjectRepo(DatasetDataRepoToken);
+        return new Proxy(repo, {
+          get(target, prop, receiver) {
+            if (prop === 'findEditableTrainingItem') {
+              return async (args: Parameters<typeof target.findEditableTrainingItem>[0]) => {
+                const item = await target.findEditableTrainingItem(args);
+                if (item && args.tx && !injectedRetryImage) {
+                  injectedRetryImage = true;
+                  return { ...item, imageId: chunkImageKey };
+                }
+                return item;
+              };
+            }
+            if (prop === 'findTrainingTaskById') {
+              return async (args: Parameters<typeof target.findTrainingTaskById>[0]) => {
+                const item = await target.findTrainingTaskById(args);
+                if (item && args.tx && !injectedCancelImage) {
+                  injectedCancelImage = true;
+                  return { ...item, imageId: datasetImageKey };
+                }
+                return item;
+              };
+            }
+            return Reflect.get(target, prop, receiver);
+          }
+        });
+      }
+      return origInjectRepo(token as typeof DatasetCollectionRepoToken);
+    }) as typeof dalContainer.injectRepo);
+
+    try {
+      await withHybridOceanBaseMongoRuntime(async () => {
+        // Site 2: retryDocumentTrainingWork 预读无图、事务内并发出现 chunk image -> 回滚并在第 2 次补声明 S3TtlRepoToken 后回调前拒绝。
+        txCalls.length = 0;
+        persistSpy.mockClear();
+        await expect(
+          retryDocumentTrainingWork({
+            scope: { teamId, datasetId, collectionId },
+            taskId: String(retryItem._id),
+            edit: { q: 'still plain text' }
+          })
+        ).rejects.toThrow(DbConfigurationError);
+        expect(txCalls).toHaveLength(2);
+        expect(txCalls[0]?.repos).not.toContain(S3TtlRepoToken);
+        expect(txCalls[0]?.callbackRan).toBe(true);
+        expect(txCalls[1]?.repos).toContain(S3TtlRepoToken);
+        expect(txCalls[1]?.callbackRan).toBe(false);
+        expect(persistSpy).not.toHaveBeenCalled();
+
+        // Site 3: cancelDocumentTrainingTask (非 cancelParse) 预读无图、事务内并发出现可删 dataset imageId -> cancelTrainingTask 前回滚并补声明重试。
+        txCalls.length = 0;
+        cancelTrainingTaskSpy.mockClear();
+        await expect(
+          cancelDocumentTrainingTask({
+            scope: { teamId, datasetId, collectionId },
+            taskId: String(cancelItem._id)
+          })
+        ).rejects.toThrow(DbConfigurationError);
+        expect(txCalls).toHaveLength(2);
+        expect(txCalls[0]?.repos).not.toContain(S3TtlRepoToken);
+        expect(txCalls[0]?.callbackRan).toBe(true);
+        expect(txCalls[1]?.repos).toContain(S3TtlRepoToken);
+        expect(txCalls[1]?.callbackRan).toBe(false);
+        expect(cancelTrainingTaskSpy).not.toHaveBeenCalled();
+      });
+    } finally {
+      injectSpy.mockRestore();
+      persistSpy.mockRestore();
+    }
+  });
+
+  it('dataset/update rolls back and retries with collection/permission repos when permissionSync is enabled concurrently', async () => {
+    const {
+      members: [owner]
+    } = await getFakeUsers(1);
+    const teamId = String(owner.teamId);
+    const tmbId = String(owner.tmbId);
+    const dataset = await injectRepo(DatasetRepoToken).create({
+      data: {
+        teamId,
+        tmbId,
+        name: 'dataset-update-toctou',
+        type: DatasetTypeEnum.apiDataset,
+        collectionPermissionEnabled: false,
+        apiDatasetServer: {
+          apiServer: {
+            baseUrl: 'https://api.example.com',
+            authorization: 'Bearer token'
+          },
+          permissionSync: false
+        }
+      }
+    });
+    const datasetId = String(dataset._id);
+
+    const origRunInTransaction = dalTransaction.runInTransaction;
+    const txCalls: Array<{ repos: unknown[]; callbackRan: boolean }> = [];
+    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
+      const entry = {
+        repos: [...((options?.repos as unknown[]) ?? [])],
+        callbackRan: false
+      };
+      txCalls.push(entry);
+      return origRunInTransaction((tx) => {
+        entry.callbackRan = true;
+        return fn(tx);
+      }, options);
+    });
+
+    const enableSpy = vi
+      .spyOn(collectionPermissionEnable, 'enableDatasetCollectionPermissions')
+      .mockResolvedValue({ collectionCount: 0 });
+    const origInjectRepo = dalContainer.injectRepo;
+    const injectSpy = vi.spyOn(dalContainer, 'injectRepo').mockImplementation(((
+      token: typeof DatasetRepoToken
+    ) => {
+      const repo = origInjectRepo(token);
+      if (token !== DatasetRepoToken) return repo;
+      return new Proxy(repo, {
+        get(target, prop, receiver) {
+          if (prop === 'lockPermissionUpdateState') {
+            return async (args: Parameters<typeof target.lockPermissionUpdateState>[0]) => {
+              const locked = await target.lockPermissionUpdateState(args);
+              if (!locked) return locked;
+              return {
+                ...locked,
+                collectionPermissionEnabled: false,
+                apiDatasetServer: {
+                  apiServer: {
+                    baseUrl: 'https://api.example.com',
+                    authorization: 'Bearer token'
+                  },
+                  permissionSync: true
+                }
+              };
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        }
+      });
+    }) as typeof dalContainer.injectRepo);
+
+    try {
+      const res = await Call(datasetUpdateHandler, {
+        auth: owner,
+        body: { id: datasetId, name: 'dataset-update-toctou-renamed' }
+      });
+      expect(res.code).toBe(200);
+      const updateTxCalls = txCalls.filter((call) => call.repos.includes(DatasetRepoToken));
+      expect(updateTxCalls).toHaveLength(2);
+      expect(updateTxCalls[0]?.repos).not.toContain(DatasetCollectionRepoToken);
+      expect(updateTxCalls[0]?.repos).not.toContain(ResourcePermissionRepoToken);
+      expect(updateTxCalls[1]?.repos).toContain(DatasetCollectionRepoToken);
+      expect(updateTxCalls[1]?.repos).toContain(ResourcePermissionRepoToken);
+      expect(enableSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      injectSpy.mockRestore();
+      enableSpy.mockRestore();
+    }
   });
 });

@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import * as dalContainer from '@fastgpt/dal/db/container';
 import { injectRepo } from '@fastgpt/dal/db/container';
 import { DbConfigurationError } from '@fastgpt/dal/db/errors';
 import { coreOceanBaseDdls } from '@fastgpt/dal/db/repos/registry';
@@ -12,6 +13,7 @@ import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime'
 import * as dalTransaction from '@fastgpt/dal/db/transaction';
 import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
+import { hashStr } from '@fastgpt/global/common/string/tools';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import {
   ChatFileTypeEnum,
@@ -41,6 +43,7 @@ import {
   markCollectionsForDeletion
 } from '@fastgpt/service/core/dataset/collection/controller';
 import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
+import { syncCollection } from '@fastgpt/service/core/dataset/collection/utils';
 import * as synonymService from '@fastgpt/service/core/dataset/synonym/service';
 import {
   appendDatasetIndexTraining,
@@ -778,7 +781,7 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
         .findOne({ collectionId: new Types.ObjectId(createRes.collectionId) });
       expect(savedCreatedDoc?.synonymVersion).toBe(7);
 
-      // 外部 tx 回调仅消费事务拥有者传入的版本号，不再访问同义词仓储。
+      // 外部 tx 回调显式传入 synonymVersion 时沿用该值，不再访问同义词仓储。
       synonymSpy.mockClear();
       const externalTxRes = await origRunInTransaction(
         (tx) =>
@@ -803,8 +806,191 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
         .collection('dataset_datas')
         .findOne({ _id: new Types.ObjectId(externalTxRes.dataIds[0]) });
       expect(savedExternalDoc?.synonymVersion).toBe(9);
+
+      // 外部 tx 回调未显式传入 synonymVersion 时仍须预读并持久化 synonymVersion（导出契约等价）。
+      synonymSpy.mockClear();
+      const externalTxPreloadAppend = await origRunInTransaction(
+        (tx) =>
+          appendDatasetIndexTraining(
+            {
+              teamId,
+              tmbId,
+              datasetId,
+              collectionId: String(collection._id),
+              vectorModelId: defaults.embedding!.modelId,
+              agentModelId: defaults.llm!.modelId,
+              data: [{ q: 'external tx preloaded synonym chunk' }]
+            },
+            tx
+          ),
+        { repos: [DatasetCollectionRepoToken, DatasetDataRepoToken] }
+      );
+      expect(externalTxPreloadAppend.insertLen).toBe(1);
+      expect(synonymSpy).toHaveBeenCalledTimes(1);
+      const savedExternalPreloadAppend = await connectionMongo.connection
+        .collection('dataset_datas')
+        .findOne({ _id: new Types.ObjectId(externalTxPreloadAppend.dataIds[0]) });
+      expect(savedExternalPreloadAppend?.synonymVersion).toBe(7);
+
+      synonymSpy.mockClear();
+      const externalTxPreloadCreate = await origRunInTransaction(
+        (tx) =>
+          createCollectionAndInsertData({
+            dataset,
+            rawText: 'external tx create collection with synonym preload',
+            createCollectionParams: {
+              teamId,
+              tmbId,
+              datasetId,
+              type: DatasetCollectionTypeEnum.virtual,
+              name: 'synonym-external-tx-collection',
+              trainingType: DatasetCollectionDataProcessModeEnum.chunk,
+              chunkTriggerType: ChunkTriggerConfigTypeEnum.minSize,
+              chunkTriggerMinSize: 1000,
+              chunkSettingMode: ChunkSettingModeEnum.auto,
+              chunkSplitMode: DataChunkSplitModeEnum.paragraph,
+              chunkSize: 1024,
+              indexSize: 512,
+              customPdfParse: false
+            },
+            tx
+          }),
+        { repos: [DatasetCollectionRepoToken, DatasetDataRepoToken] }
+      );
+      expect(externalTxPreloadCreate.results.insertLen).toBe(1);
+      expect(synonymSpy).toHaveBeenCalledTimes(1);
+      const savedExternalPreloadCreate = await connectionMongo.connection
+        .collection('dataset_datas')
+        .findOne({ collectionId: new Types.ObjectId(externalTxPreloadCreate.collectionId) });
+      expect(savedExternalPreloadCreate?.synonymVersion).toBe(7);
     } finally {
       Object.assign(serviceEnv, { DATASET_SYNONYM_ENABLED: prevEnabled });
     }
+  });
+
+  it('syncCollection rolls back and retries with S3TtlRepoToken when revert parse gains rawTextS3Key concurrently', async () => {
+    const { teamId, tmbId, datasetId, dataset } = await createTestDataset();
+    const rawText = 'matched-sync-body';
+    const rawTextHash = hashStr(rawText);
+    const revertRawTextS3Key = `dataset/${datasetId}/revert-parse-source.txt`;
+    const usageId = createEntityId();
+
+    const [collection] = await injectRepo(DatasetCollectionRepoToken).createMany({
+      items: [
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          name: 'sync-toctou-target',
+          nameSortKey: buildDatasetCollectionNameSortKey('sync-toctou-target'),
+          type: DatasetCollectionTypeEnum.link,
+          rawLink: 'https://example.com/toctou',
+          hashRawText: rawTextHash,
+          training: {
+            status: 'active',
+            usageId,
+            revision: 1,
+            parse: { status: 'active' }
+          }
+        }
+      ]
+    });
+    const collectionId = String(collection._id);
+
+    const origRunInTransaction = dalTransaction.runInTransaction;
+    const txCalls: Array<{ repos: unknown[]; callbackRan: boolean }> = [];
+    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementation((fn, options) => {
+      const entry = {
+        repos: [...((options?.repos as unknown[]) ?? [])],
+        callbackRan: false
+      };
+      txCalls.push(entry);
+      return origRunInTransaction((tx) => {
+        entry.callbackRan = true;
+        return fn(tx);
+      }, options);
+    });
+
+    const origInjectRepo = dalContainer.injectRepo;
+    const cancelTrainingTaskSpy = vi.fn();
+    const injectSpy = vi.spyOn(dalContainer, 'injectRepo').mockImplementation(((
+      token: typeof DatasetCollectionRepoToken
+    ) => {
+      const repo = origInjectRepo(token);
+      if (token !== DatasetCollectionRepoToken) return repo;
+      return new Proxy(repo, {
+        get(target, prop, receiver) {
+          if (prop === 'cancelTrainingTask') {
+            return (...args: Parameters<typeof target.cancelTrainingTask>) => {
+              cancelTrainingTaskSpy(...args);
+              return target.cancelTrainingTask(...args);
+            };
+          }
+          if (prop === 'findById') {
+            return async (args: Parameters<typeof target.findById>[0]) => {
+              const doc = await target.findById(args);
+              if (!doc) return doc;
+              if (args.tx) {
+                return {
+                  ...doc,
+                  training: {
+                    ...doc.training!,
+                    parse: { status: 'active' as const, rawTextS3Key: revertRawTextS3Key }
+                  }
+                };
+              }
+              return doc;
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        }
+      });
+    }) as typeof dalContainer.injectRepo);
+
+    try {
+      // 混合模式下：第 1 次未声明 S3TtlRepoToken 在 cancelTrainingTask 前回滚；第 2 次补声明后在进回调前 fail-closed 拒绝。
+      await withHybridOceanBaseMongoRuntime(async () => {
+        await expect(
+          syncCollection(
+            {
+              ...collection,
+              dataset
+            },
+            { prefetchedSource: { rawText } }
+          )
+        ).rejects.toThrow(DbConfigurationError);
+      });
+      expect(txCalls).toHaveLength(2);
+      expect(txCalls[0]?.repos).not.toContain(S3TtlRepoToken);
+      expect(txCalls[0]?.callbackRan).toBe(true);
+      expect(txCalls[1]?.repos).toContain(S3TtlRepoToken);
+      expect(txCalls[1]?.callbackRan).toBe(false);
+      expect(cancelTrainingTaskSpy).not.toHaveBeenCalled();
+
+      // 纯 Mongo 模式下：第 1 次回滚，第 2 次补声明 S3TtlRepoToken 后成功撤销并登记 TTL。
+      txCalls.length = 0;
+      await syncCollection(
+        {
+          ...collection,
+          dataset
+        },
+        { prefetchedSource: { rawText } }
+      );
+      expect(txCalls).toHaveLength(2);
+      expect(txCalls[0]?.repos).not.toContain(S3TtlRepoToken);
+      expect(txCalls[1]?.repos).toContain(S3TtlRepoToken);
+      expect(cancelTrainingTaskSpy).toHaveBeenCalledTimes(1);
+      await expect(
+        injectRepo(S3TtlRepoToken).findPendingKeys({
+          bucketName: S3Buckets.private,
+          keys: [revertRawTextS3Key]
+        })
+      ).resolves.toEqual([revertRawTextS3Key]);
+    } finally {
+      injectSpy.mockRestore();
+    }
+    expect(
+      await injectRepo(DatasetCollectionRepoToken).findById({ id: collectionId, teamId })
+    ).not.toBeNull();
   });
 });

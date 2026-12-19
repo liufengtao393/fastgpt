@@ -1,7 +1,10 @@
 import { sql, type Kysely, type Selectable } from 'kysely';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
-import { OceanBaseRepositoryBase } from '../../../oceanbase/base';
-import { parseOceanBaseJsonColumn, readOceanBaseUtcServerTime } from '../../../oceanbase/helpers';
+import {
+  OceanBaseRepositoryBase,
+  parseOceanBaseJsonColumn,
+  readOceanBaseUtcServerTime
+} from '../../../oceanbase/base';
 import { clampQueryLimit, PersistedDateSchema } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
 import type { DbSession } from '../../../types';
